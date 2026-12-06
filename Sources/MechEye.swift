@@ -170,15 +170,29 @@ enum MechEye {
         g.scaleBy(x: s, y: s)
     }
 
-    static func draw(_ g: inout GraphicsContext, size: CGSize, t: Double, stare: Stare?) {
+    /// layers 给了缓存的位图时：外壳和眼窝底色（back）、玻璃罩（front）直接贴图，每帧只画齿圈、眼窝边和眼球。
+    /// 齿圈（半径 80～92）和眼窝底色（半径 80 以内）不重叠，先贴底色再画齿圈，画面和逐层现画一样
+    static func draw(_ g: inout GraphicsContext, size: CGSize, t: Double, stare: Stare?, layers: ArtLayers = .none) {
         unitSpace(&g, size)
         let p = pose(t, stare)
 
-        drawHousing(&g)
-        drawGear(&g, angle: p.gear)
-        drawCavity(&g)
+        if let back = layers.back {
+            g.draw(back, in: layers.rect)
+            drawGear(&g, angle: p.gear)
+            drawCavityRim(&g)
+        } else {
+            drawHousing(&g)
+            drawGear(&g, angle: p.gear)
+            drawCavity(&g)
+        }
         drawEyeball(&g, p)
-        drawGlass(&g)
+        layers.front(&g, orDraw: drawGlass)
+    }
+
+    /// 不动的后层：外壳 + 眼窝底色（ArtLayerCache 画成位图）
+    static func drawBack(_ g: inout GraphicsContext) {
+        drawHousing(&g)
+        drawCavityFill(&g)
     }
 
     static func circle(_ r: Double, _ c: CGPoint = .zero) -> Path {
@@ -263,8 +277,17 @@ enum MechEye {
     }
 
     static func drawCavity(_ g: inout GraphicsContext) {
+        drawCavityFill(&g)
+        drawCavityRim(&g)
+    }
+
+    static func drawCavityFill(_ g: inout GraphicsContext) {
         g.fill(circle(80), with: .radialGradient(Gradient(colors: [rgb(0x050506), rgb(0x16181C)]),
                                                  center: .zero, startRadius: 40, endRadius: 80))
+    }
+
+    /// 眼窝边压在齿圈内沿上，要在齿圈之后画
+    static func drawCavityRim(_ g: inout GraphicsContext) {
         g.stroke(circle(79), with: .color(.black.opacity(0.85)), lineWidth: 3)
     }
 

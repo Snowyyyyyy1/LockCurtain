@@ -90,7 +90,9 @@ enum ClockArt {
     static let beats = 3.0                        // 每秒跳几下；摆轮一来一回是两跳
     static let window = CGPoint(x: 0, y: 50)      // 6 点位的镂空窗
 
-    static func draw(_ g: inout GraphicsContext, size: CGSize, t: Double) {
+    /// layers.back 是表壳 + 表盘 + 刻度、layers.front 是表镜。镂空窗（6 点位，半径 21）和刻度不重叠
+    /// （6 点没有刻度），所以缓存时先贴刻度再画机芯，画面一样
+    static func draw(_ g: inout GraphicsContext, size: CGSize, t: Double, layers: ArtLayers = .none) {
         M.unitSpace(&g, size)
         let c = Calendar.current.dateComponents([.hour, .minute, .second], from: Date(timeIntervalSinceReferenceDate: t))
         let frac = t - t.rounded(.down)           // 时区偏移都是整秒，小数部分直接取 t 的
@@ -99,12 +101,24 @@ enum ClockArt {
         let minute = Double(c.minute ?? 0) + (Double(c.second ?? 0) + frac) / 60
         let hour = Double((c.hour ?? 0) % 12) + minute / 60
 
+        if let back = layers.back {
+            g.draw(back, in: layers.rect)
+            drawMovement(&g, t: t)
+        } else {
+            drawCase(&g)
+            drawDial(&g)
+            drawMovement(&g, t: t)
+            drawIndices(&g)
+        }
+        drawHands(&g, hour: hour, minute: minute, second: second)
+        layers.front(&g, orDraw: drawCrystal)
+    }
+
+    /// 不动的后层：表壳 + 表盘 + 刻度
+    static func drawBack(_ g: inout GraphicsContext) {
         drawCase(&g)
         drawDial(&g)
-        drawMovement(&g, t: t)
         drawIndices(&g)
-        drawHands(&g, hour: hour, minute: minute, second: second)
-        drawCrystal(&g)
     }
 
     /// 表壳：滚花外圈 + 抛光斜面表圈 + 和机械眼一样的一圈橙色余光
@@ -311,7 +325,8 @@ enum VaultArt {
         return stop(m - 1) + dir * delta * M.spring(tau, omega: 9, zeta: 0.7)
     }
 
-    static func draw(_ g: inout GraphicsContext, size: CGSize, t: Double) {
+    /// layers.back 是墙板 + 门
+    static func draw(_ g: inout GraphicsContext, size: CGSize, t: Double, layers: ArtLayers = .none) {
         M.unitSpace(&g, size)
         // 一轮 4 段：前 3 段各拨一个数，第 4 段拧转轮
         let cycle = Int((t / (4 * slot)).rounded(.down))
@@ -321,10 +336,15 @@ enum VaultArt {
         let dial = k < 3 ? dialAngle(cycle * 3 + k, tau) : dialAngle(cycle * 3 + 2, slot)
         let wheel = k < 3 ? 0 : 90 * (M.spring(tau - 0.1, omega: 14, zeta: 0.55) - M.spring(tau - 0.8, omega: 14, zeta: 0.6))
 
-        drawWall(&g)
-        drawDoor(&g)
+        layers.back(&g, orDraw: drawBack)
         drawWheel(&g, wheel)
         drawDial(&g, dial)
+    }
+
+    /// 不动的后层：墙板 + 门
+    static func drawBack(_ g: inout GraphicsContext) {
+        drawWall(&g)
+        drawDoor(&g)
     }
 
     /// 墙板：横向拉丝的方形钢板（比门暗一档，把门衬出来）+ 四角螺丝 + 门缝
@@ -445,8 +465,11 @@ enum PadlockArt {
     static let body = CGRect(x: -56, y: -16, width: 112, height: 86)
     static let plug = CGPoint(x: 0, y: 34)
 
-    static func draw(_ g: inout GraphicsContext, size: CGSize, t: Double) {
+    /// layers.back 是锁身（drawBodyLayer，已经含往下挪的 10），跟着锁一起震。
+    /// 先震再挪和先挪再震一样，所以贴图只叠震动：不震的时候正好落在像素格上
+    static func draw(_ g: inout GraphicsContext, size: CGSize, t: Double, layers: ArtLayers = .none) {
         M.unitSpace(&g, size)
+        var shaken = g
         g.translateBy(x: 0, y: 10)                // 锁梁在上，整体视觉中心往下挪一点
         let tau = t - (t / cycle).rounded(.down) * cycle
         let turn = 38 * (M.spring(tau, omega: 30, zeta: 0.55) - M.spring(tau - 0.75, omega: 26, zeta: 0.5))
@@ -458,9 +481,20 @@ enum PadlockArt {
         var lock = g
         lock.translateBy(x: shake * 0.3, y: shake)
         drawShackle(&lock, drop: seat)
-        drawBody(&lock)
+        if let body = layers.back {
+            shaken.translateBy(x: shake * 0.3, y: shake)
+            shaken.draw(body, in: layers.rect)
+        } else {
+            drawBody(&lock)
+        }
         drawPlug(&lock, turn: turn, glow: glow)
         drawShine(&lock, tau: tau)
+    }
+
+    /// 缓存用的锁身：图案坐标系里往下挪 10 再画，和 draw 里的位置一样
+    static func drawBodyLayer(_ g: inout GraphicsContext) {
+        g.translateBy(x: 0, y: 10)
+        drawBody(&g)
     }
 
     /// 锁梁：粗钢棒弯成 U 形，按圆柱打光：左腿和顶上外侧亮、右腿里侧亮
@@ -864,14 +898,15 @@ enum TalismanArt {
         return p
     }()
 
-    static func draw(_ g: inout GraphicsContext, size: CGSize, t: Double) {
+    /// layers.back 是纸，贴在摆动后的坐标系里
+    static func draw(_ g: inout GraphicsContext, size: CGSize, t: Double, layers: ArtLayers = .none) {
         M.unitSpace(&g, size)
         let tc = t.truncatingRemainder(dividingBy: cycle)
         // 纸绕上边中点轻轻摆，整张上下浮
         g.translateBy(x: 0, y: 2.5 * sin(t * 2 * .pi / 4.3) + paper.minY)
         g.rotate(by: .degrees(1.3 * sin(t * 2 * .pi / 6.5)))
         g.translateBy(x: 0, y: -paper.minY)
-        drawPaper(&g)
+        layers.back(&g, orDraw: drawPaper)
 
         let done = schedule[schedule.count - 1].end
         let fade = 1 - smoothstep((tc - cycle + 1.4) / 1.0)

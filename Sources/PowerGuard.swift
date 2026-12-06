@@ -22,6 +22,8 @@ final class PowerGuard {
     private var engaged = false
     private var assertion: IOPMAssertionID = 0
     private var savedBrightness: [CGDirectDisplayID: Float] = [:]
+    /// 调到 0 亮度的屏：遮罩上的图案在这些屏上不动（看不见，不白画）
+    private(set) var dimmedDisplayIDs: Set<CGDirectDisplayID> = []
 
     func engage() {
         guard !engaged else { return }
@@ -64,12 +66,14 @@ final class PowerGuard {
             var b: Float = 0
             guard get(id, &b) == 0 else { continue }
             savedBrightness[id] = b
-            NSLog("PowerGuard: display %u brightness %.2f -> 0, set=%d", id, b, set(id, 0))
+            let r = set(id, 0)
+            if r == 0 { dimmedDisplayIDs.insert(id) }
+            NSLog("PowerGuard: display %u brightness %.2f -> 0, set=%d", id, b, r)
         }
     }
 
     private func restoreBrightness() {
-        defer { savedBrightness.removeAll() }
+        defer { savedBrightness.removeAll(); dimmedDisplayIDs.removeAll() }
         guard !savedBrightness.isEmpty,
               let set = Self.symbol("DisplayServicesSetBrightness", as: SetFn.self) else { return }
         for (id, b) in savedBrightness {

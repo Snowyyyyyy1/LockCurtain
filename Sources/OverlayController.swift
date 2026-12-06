@@ -674,7 +674,8 @@ final class OverlayController {
         let dim = buildDim(Prefs.curtainBackground.dim)
         let art = Prefs.curtainArt
         // 图案中心：水平居中，竖直方向按 offsetY 往上挪（Auto Layout 的 y 朝下，屏幕坐标的 y 朝上）
-        let artView = buildArt(art, center: CGPoint(x: screen.frame.midX, y: screen.frame.midY - art.offsetY))
+        let artView = buildArt(art, center: CGPoint(x: screen.frame.midX, y: screen.frame.midY - art.offsetY),
+                               dimmed: power.dimmedDisplayIDs.contains(screen.displayID))
         let text = buildText(for: mode ?? .preview)
 
         for v in [wallpaperView, dim, artView, text] { content.addSubview(v) }
@@ -717,9 +718,9 @@ final class OverlayController {
         return v
     }
 
-    /// 中间的图案（CurtainArt.swift），设置里可换
-    private func buildArt(_ art: CurtainArt, center: CGPoint) -> NSView {
-        let v = NSHostingView(rootView: CurtainArtView(art: art, center: center))
+    /// 中间的图案（CurtainArt.swift），设置里可换。dimmed：这块屏被调到 0 亮度，图案停住
+    private func buildArt(_ art: CurtainArt, center: CGPoint, dimmed: Bool) -> NSView {
+        let v = NSHostingView(rootView: CurtainArtView(art: art, center: center, dimmed: dimmed, isAway: mode == .away))
         v.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             v.widthAnchor.constraint(equalToConstant: art.size),

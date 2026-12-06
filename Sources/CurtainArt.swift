@@ -3,7 +3,10 @@
 // 动画图案都是「时间 t → 一帧」的纯函数，用 TimelineView + Canvas 实时画；
 // 同一个 t 永远画出同一帧，Tools/EyePreview.swift 靠这一点离线出预览。
 // 两只眼还会盯光标，多一个参数 MechEye.Stare，记着光标什么时候动过、眼球最近一跳的起止点。
-// 新加一种图案：在 CurtainArt 里加一个 case，补上 title / size / offsetY / draw。
+// 不动的层（外壳、表盘、墙板、锁身、纸）带每帧都要算的阴影和模糊：ArtLayerCache 按尺寸画成位图，
+// 每帧贴图、只画动的部分。不传缓存层时（Tools/EyePreview）照旧逐层现画，结果一样。
+// 遮罩上的图案在这块屏被调到 0 亮度时整个停住；离开模式下光标 30 秒没动降到每秒 8 帧，一动马上回到 30 帧。
+// 新加一种图案：在 CurtainArt 里加一个 case，补上 title / size / offsetY / layeredDraw（有不动的层再补 staticBack / staticFront）。
 
 import AppKit
 import OpenDirectory
@@ -44,16 +47,46 @@ enum CurtainArt: String, CaseIterable, Identifiable {
         }
     }
 
-    /// 动画图案的画法；静态图案为 nil。最后一个参数是盯光标的状态，只有两只眼用
+    /// 动画图案的画法，所有层现画；静态图案为 nil。最后一个参数是盯光标的状态，只有两只眼用
     var draw: ((inout GraphicsContext, CGSize, Double, MechEye.Stare?) -> Void)? {
+        layeredDraw.map { f in { g, s, t, stare in f(&g, s, t, stare, .none) } }
+    }
+
+    /// 同上，不动的层有缓存的位图就贴图（ArtLayers.none = 全部现画）
+    var layeredDraw: ((inout GraphicsContext, CGSize, Double, MechEye.Stare?, ArtLayers) -> Void)? {
         switch self {
-        case .mechEye: MechEye.draw
-        case .demonEye: DemonEye.draw
-        case .clock: { g, s, t, _ in ClockArt.draw(&g, size: s, t: t) }
-        case .talisman: { g, s, t, _ in TalismanArt.draw(&g, size: s, t: t) }
-        case .vault: { g, s, t, _ in VaultArt.draw(&g, size: s, t: t) }
-        case .padlock: { g, s, t, _ in PadlockArt.draw(&g, size: s, t: t) }
+        case .mechEye: { g, s, t, stare, l in MechEye.draw(&g, size: s, t: t, stare: stare, layers: l) }
+        case .demonEye: { g, s, t, stare, _ in DemonEye.draw(&g, size: s, t: t, stare: stare) }
+        case .clock: { g, s, t, _, l in ClockArt.draw(&g, size: s, t: t, layers: l) }
+        case .talisman: { g, s, t, _, l in TalismanArt.draw(&g, size: s, t: t, layers: l) }
+        case .vault: { g, s, t, _, l in VaultArt.draw(&g, size: s, t: t, layers: l) }
+        case .padlock: { g, s, t, _, l in PadlockArt.draw(&g, size: s, t: t, layers: l) }
         case .custom, .none: nil
+        }
+    }
+
+    /// 不动的后层（图案坐标系里画），ArtLayerCache 画成位图；nil = 没有
+    var staticBack: ((inout GraphicsContext) -> Void)? {
+        switch self {
+        case .mechEye: MechEye.drawBack
+        case .clock: ClockArt.drawBack
+        case .vault: VaultArt.drawBack
+        case .padlock: PadlockArt.drawBodyLayer
+        case .talisman: TalismanArt.drawPaper
+        case .demonEye, .custom, .none: nil
+        }
+    }
+
+    /// 缓存的层贴在一直在动的坐标系里（纸在摆），贴图时要重新取样：位图按两倍像素画、高质量插值，纸纤维不发糊。
+    /// 锁身只在验锁那一下震，平时落在像素格上，按不动的处理
+    var staticLayersMove: Bool { self == .talisman }
+
+    /// 不动的前层（压在动的部分上面）
+    var staticFront: ((inout GraphicsContext) -> Void)? {
+        switch self {
+        case .mechEye: MechEye.drawGlass
+        case .clock: ClockArt.drawCrystal
+        default: nil
         }
     }
 
@@ -70,30 +103,138 @@ enum CurtainArt: String, CaseIterable, Identifiable {
     }
 }
 
+/// 图案里不动的层画好的位图。rect 是位图在图案坐标系（MechEye.unitSpace）里的位置：
+/// 比画布四周各多 pad 点，阴影、锁的震动、纸的摆动都不会被裁掉
+struct ArtLayers {
+    var back: Image?
+    var front: Image?
+    var rect: CGRect = .zero
+
+    static let none = ArtLayers()
+    static let pad: CGFloat = 16
+
+    /// 画布 size（点）的位图范围，换到图案坐标系里。没有额外变换时正好落在像素格上，贴图不糊
+    static func unitRect(for size: CGSize) -> CGRect {
+        let s = min(size.width, size.height) / 240
+        return CGRect(x: (-pad - size.width / 2) / s, y: (-pad - size.height / 2) / s,
+                      width: (size.width + 2 * pad) / s, height: (size.height + 2 * pad) / s)
+    }
+
+    func back(_ g: inout GraphicsContext, orDraw draw: (inout GraphicsContext) -> Void) {
+        if let back { g.draw(back, in: rect) } else { draw(&g) }
+    }
+
+    func front(_ g: inout GraphicsContext, orDraw draw: (inout GraphicsContext) -> Void) {
+        if let front { g.draw(front, in: rect) } else { draw(&g) }
+    }
+}
+
+/// 按（图案, 画布尺寸, 屏幕倍率）把不动的层画一次，之后一直用。一张 192pt 见方的 2 倍图约 0.6 MB
+@MainActor
+enum ArtLayerCache {
+    private struct Key: Hashable {
+        let art: CurtainArt
+        let width: Double
+        let height: Double
+        let scale: Double
+    }
+
+    private static var cache: [Key: ArtLayers] = [:]
+
+    static func layers(_ art: CurtainArt, size: CGSize, scale: CGFloat) -> ArtLayers {
+        guard size.width > 0, size.height > 0, art.staticBack != nil || art.staticFront != nil else { return .none }
+        let key = Key(art: art, width: size.width, height: size.height, scale: scale)
+        if let hit = cache[key] { return hit }
+        let moves = art.staticLayersMove
+        let layers = ArtLayers(back: art.staticBack.flatMap { render($0, size: size, scale: scale, moves: moves) },
+                               front: art.staticFront.flatMap { render($0, size: size, scale: scale, moves: moves) },
+                               rect: ArtLayers.unitRect(for: size))
+        cache[key] = layers
+        return layers
+    }
+
+    /// moves：贴图会重新取样，按两倍像素画、高质量插值；不动的层按屏幕像素画、默认插值，1:1 贴上和现画一样
+    private static func render(_ draw: @escaping (inout GraphicsContext) -> Void, size: CGSize, scale: CGFloat,
+                               moves: Bool) -> Image? {
+        let pad = ArtLayers.pad
+        let canvas = Canvas { g, _ in
+            g.translateBy(x: pad, y: pad)
+            MechEye.unitSpace(&g, size)
+            draw(&g)
+        }
+        .frame(width: size.width + 2 * pad, height: size.height + 2 * pad)
+        let renderer = ImageRenderer(content: canvas)
+        renderer.scale = moves ? 2 * scale : scale
+        guard let cg = renderer.cgImage else { return nil }
+        let image = Image(decorative: cg, scale: renderer.scale)
+        return moves ? image.interpolation(.high) : image
+    }
+}
+
+/// 离开模式下光标多久没动算「没人看」，降到多少帧
+private enum IdleThrottle {
+    static let after: TimeInterval = 30
+    static let activeFPS = 30.0
+    static let idleFPS = 8.0
+}
+
+/// 光标最后一次动的时刻。在 Canvas 里每帧更新，引用类型，改它不触发重画
+private final class CursorIdle {
+    private var cursor: CGPoint?
+    private(set) var lastMove = Date.timeIntervalSinceReferenceDate
+
+    /// 返回光标这一帧动没动
+    func feed(_ t: Double, cursor c: CGPoint) -> Bool {
+        defer { cursor = c }
+        guard let last = cursor, hypot(c.x - last.x, c.y - last.y) > 0.5 else { return false }
+        lastMove = t
+        return true
+    }
+}
+
 struct CurtainArtView: View {
     let art: CurtainArt
     /// 设置窗口里没选中的缩略图停在一帧，省得几个一起跑
     var animated = true
     /// 图案中心的屏幕坐标（原点在左下）。遮罩上给出，眼睛就会盯着光标；设置窗口里不给
     var center: CGPoint?
+    /// 这块屏被离开模式调到 0 亮度：看不见，停在一帧
+    var dimmed = false
+    /// 离开模式：光标 30 秒没动降到每秒 8 帧
+    var isAway = false
     @State private var stare = MechEye.Stare()
+    @State private var idle = CursorIdle()
+    @State private var slow = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.displayScale) private var displayScale
 
     var body: some View {
-        if let draw = art.draw {
+        if let draw = art.layeredDraw {
             // 30 帧够看出动作；遮罩可能挂几个小时，没必要跑满刷新率。系统开了「减弱动态效果」就停在一帧
-            let paused = !animated || reduceMotion
-            TimelineView(.animation(minimumInterval: 1.0 / 30, paused: paused)) { tl in
+            let paused = !animated || reduceMotion || dimmed
+            let fps = slow ? IdleThrottle.idleFPS : IdleThrottle.activeFPS
+            TimelineView(.animation(minimumInterval: 1 / fps, paused: paused)) { tl in
                 let t = tl.date.timeIntervalSinceReferenceDate
                 Canvas { g, size in
+                    let layers = ArtLayerCache.layers(art, size: size, scale: displayScale)
                     // 遮罩吞掉鼠标移动，但光标照样动（系统画的），每帧读一次光标位置就够，不用新权限
-                    if !paused, art.stares, let center { stare.feed(t, cursor: NSEvent.mouseLocation, eye: center) }
-                    draw(&g, size, paused ? art.stillTime(t) : t, paused ? nil : stare)
+                    let cursor = NSEvent.mouseLocation
+                    if !paused, art.stares, let center { stare.feed(t, cursor: cursor, eye: center) }
+                    if !paused, isAway { throttle(t, cursor: cursor) }
+                    draw(&g, size, paused ? art.stillTime(t) : t, paused ? nil : stare, layers)
                 }
             }
         } else if art == .custom {
             CustomImageArt()
         }
+    }
+
+    /// 画的时候不能改 @State，换帧率放到下一轮主线程
+    private func throttle(_ t: Double, cursor: CGPoint) {
+        let moved = idle.feed(t, cursor: cursor)
+        let wantSlow = !moved && t - idle.lastMove > IdleThrottle.after
+        guard wantSlow != slow else { return }
+        DispatchQueue.main.async { slow = wantSlow }
     }
 }
 
