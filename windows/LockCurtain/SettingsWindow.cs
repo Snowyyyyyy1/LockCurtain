@@ -6,7 +6,7 @@
 // 侧栏顺序和 Mac 版一致（Colo A1）：通用 / 手机 / 离开模式 / 保持唤醒 / 规则 / 远程控制 / 权限。和 Mac 版的差别：
 //   通用      没有「在 Dock 中显示」和「锁屏时也盖上幕布」：Windows 的锁屏界面在安全桌面上，幕布盖不上去
 //   手机      同一套（A1）：配上的手机一台一行（已连上 / 没连上 · 上次连上），一台一台撤；没配过时是空状态；蓝牙横幅
-//   离开模式  一样
+//   离开模式  一样，另外多一个「盖上幕布」的全局快捷键（GlobalHotkey.cs）：点「录制…」后按组合键，Esc 取消
 //   保持唤醒  同一套（A3）：和托盘面板、右键菜单同一份菜单（KeepAwakeMenu）
 //   规则      一样（RulesPage.cs）
 //   远程控制  只有一行命令（copy §16.9，D2）；SSH 远程控制还没在 Windows 上实测过，先不写步骤
@@ -27,10 +27,14 @@ internal sealed class SettingsWindow : Form
     const int LogicalWidth = 760, LogicalHeight = 520, NavWidth = 200, NavItemHeight = 36;
 
     public const string PhonePage = "手机", KeepAwakePage = "保持唤醒";
+    const string AwayPage = "离开模式";
 
     readonly Action enterAway, showPairing, showGuide;
     readonly PhoneLink phone;
     readonly KeepAwake keepAwake;
+    readonly GlobalHotkey hotkey;
+    /// 离开模式页正在录快捷键：下一个带 Ctrl / Alt 的组合键存下来
+    bool recordingHotkey;
     readonly Theme theme = Theme.Current();
     /// 手机页的「N 分钟前」、保持唤醒页的「还剩 …」跟着走
     readonly System.Windows.Forms.Timer tick = new() { Interval = 30_000 };
@@ -47,18 +51,20 @@ internal sealed class SettingsWindow : Form
     readonly PageView page;
     Font? navFont;
 
-    public SettingsWindow(RuleStore rules, Action enterAway, PhoneLink phone, KeepAwake keepAwake, Action showPairing, Action showGuide)
+    public SettingsWindow(RuleStore rules, Action enterAway, PhoneLink phone, KeepAwake keepAwake, GlobalHotkey hotkey,
+                          Action showPairing, Action showGuide)
     {
         this.enterAway = enterAway;
         this.phone = phone;
         this.keepAwake = keepAwake;
+        this.hotkey = hotkey;
         this.showPairing = showPairing;
         this.showGuide = showGuide;
         pages = new (string, Action<PageView>)[]
         {
             ("通用", BuildGeneral),
             (PhonePage, BuildPhone),
-            ("离开模式", BuildAway),
+            (AwayPage, BuildAway),
             (KeepAwakePage, BuildKeepAwake),
             (RulesPage.Title, v => RulesPage.Build(v, rules, this)),
             ("远程控制", BuildRemote),
@@ -164,6 +170,7 @@ internal sealed class SettingsWindow : Form
     {
         phone.PhonesChanged -= OnPhonesChanged;
         keepAwake.Changed -= OnKeepAwakeChanged;
+        RecordHotkey(false);
         tick.Dispose();
         foreach (var b in icons.Values) b.Dispose();
         navFont?.Dispose();
@@ -173,6 +180,7 @@ internal sealed class SettingsWindow : Form
 
     void ShowPage()
     {
+        RecordHotkey(false);
         var index = Math.Max(0, nav.SelectedIndex);
         page.Build(pages[index].Title, pages[index].Build);
     }
@@ -352,6 +360,67 @@ internal sealed class SettingsWindow : Form
         v.Section("离开模式", () => "幕布盖着的时候，你的按键和点击会被吞掉，不会传给下层的程序；agent 的合成输入照常穿透。")
             .Value("回来时", "碰一下键盘或鼠标：先锁屏，再撤下幕布")
             .Button("现在盖上幕布", enterAway);
+        v.Section("快捷键", () => hotkey.Conflict
+                ? "这组快捷键被别的程序占用了，盖不上幕布。换一组试试。"
+                : "在任何程序里按这组键都会盖上幕布。要带 Ctrl 或 Alt。")
+            .Add(HotkeyRow(v));
+    }
+
+    PageView.Row HotkeyRow(PageView v)
+    {
+        var combo = Settings.Current.AwayHotkey is { } value ? GlobalHotkey.Describe((Keys)value) : null;
+        if (recordingHotkey)
+            return new PageView.Row
+            {
+                Title = "盖上幕布",
+                Detail = "按下新的组合键，按 Esc 取消",
+                Controls = new Control[] { v.MakeButton("取消", StopRecordingHotkey) },
+            };
+        var controls = new List<Control> { v.MakeButton(combo == null ? "录制…" : "更改…", () =>
+        {
+            RecordHotkey(true);
+            Refresh(AwayPage);
+        }) };
+        if (combo != null)
+            controls.Add(v.MakeButton("清除", () =>
+            {
+                Settings.Update(s => s.AwayHotkey = null);
+                Refresh(AwayPage);
+            }));
+        return new PageView.Row { Title = "盖上幕布", Value = combo ?? "未设置", Controls = controls.ToArray() };
+    }
+
+    /// 开始 / 停止录快捷键；录的时候先不注册现在的快捷键
+    void RecordHotkey(bool on)
+    {
+        recordingHotkey = on;
+        hotkey.Suspended = on;
+    }
+
+    void StopRecordingHotkey()
+    {
+        RecordHotkey(false);
+        Refresh(AwayPage);
+    }
+
+    /// 录快捷键时，按键都在这里截下，不给页面上的控件：Esc 取消，带 Ctrl / Alt 的组合键存下来，别的（只按了修饰键）接着等
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (!recordingHotkey) return base.ProcessCmdKey(ref msg, keyData);
+        if (keyData == Keys.Escape) StopRecordingHotkey();
+        else if (GlobalHotkey.IsValid(keyData))
+        {
+            Settings.Update(s => s.AwayHotkey = (int)keyData);
+            StopRecordingHotkey();
+        }
+        return true;
+    }
+
+    /// 窗口不在前台了就不录（按键也到不了这里）
+    protected override void OnDeactivate(EventArgs e)
+    {
+        base.OnDeactivate(e);
+        if (recordingHotkey) StopRecordingHotkey();
     }
 
     // MARK: - 手机（Colo A1，copy §16.1）

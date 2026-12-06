@@ -5,9 +5,15 @@
 // 整只眼是时间 t（和盯光标的状态 Stare）的纯函数，由调用方按帧调用 Draw。
 // 动作都是「机械」的：齿圈一格一格跳、眼球快速转到新位置再带一点过冲停住、
 // 光圈跟着重新对焦，偶尔整个合上再打开（眨眼）。有人动鼠标时转过去盯着光标。
+//
+// 每帧只画会动的：齿圈的齿、眼球。不动的两层（StillLayers）按像素尺寸画一次存起来，每帧 1:1 贴上：
+//   底层  外壳 + 齿圈的环（转起来看不出来）+ 眼窝。眼窝最外到半径 80.5，齿从 84 起，先画眼窝后画齿结果一样
+//   顶层  玻璃罩
+// 画出来和整只现画一样（顺序不变，贴图按整数像素对齐）。
 
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using static LockCurtain.ArtKit;
 
 namespace LockCurtain;
@@ -149,20 +155,111 @@ internal static class MechEye
     /// 调用方已设好 SmoothingMode 并把 g 平移到方块左上角。
     public static void Draw(Graphics g, float side, double t, Stare? stare)
     {
-        float s = side / 240f;                 // 与 Swift 的 min(size)/240 一致
         Pose p = PoseAt(t, stare);
+        GraphicsState st;
+        if (StillLayers.For(g, side) is not { } still)
+        {
+            st = g.Save();
+            ToDesign(g, side);
+            DrawHousing(g);
+            DrawGearRing(g);
+            DrawTeeth(g, p.Gear);
+            DrawCavity(g);
+            DrawEyeball(g, p);
+            DrawGlass(g);
+            g.Restore(st);
+            return;
+        }
 
-        GraphicsState st = g.Save();
+        still.Layers.Blit(g, still.Layers.Under, still.X, still.Y);
+        st = g.Save();
+        ToDesign(g, side);
+        DrawTeeth(g, p.Gear);
+        DrawEyeball(g, p);
+        g.Restore(st);
+        still.Layers.Blit(g, still.Layers.Over, still.X, still.Y);
+    }
+
+    /// 从 (0,0)-(side,side) 的方块换到设计坐标：原点在中心、半径 120
+    private static void ToDesign(Graphics g, float side)
+    {
+        float s = side / 240f;                 // 与 Swift 的 min(size)/240 一致
         g.TranslateTransform(side / 2f, side / 2f);
         g.ScaleTransform(s, s);
+    }
 
-        DrawHousing(g);
-        DrawGear(g, p.Gear);
-        DrawCavity(g);
-        DrawEyeball(g, p);
-        DrawGlass(g);
+    /// 不动的两层，按 (方块边长, 方块左上角在设备像素里的小数部分, 抗锯齿设置) 画一次存起来。
+    /// 小数部分画进图里，贴的时候只按整数像素平移、1:1 不缩放，所以和直接画在那个位置一样。
+    /// 只在 g 是纯平移（遮罩和设置里的缩略图都是）时用；有缩放、旋转就照旧整只画。
+    /// 存满 MaxCached 组就不再存（不扔：别的窗口可能正贴着），新尺寸照旧整只画
+    private sealed class StillLayers
+    {
+        const int MaxCached = 8;
+        /// 外壳的投影最远到半径 128（设计坐标），超出 240 的方块，四边各留到 130
+        const float Reach = 130f / 120f;
+        static readonly Dictionary<(float Side, float Dx, float Dy, SmoothingMode Smoothing, PixelOffsetMode Offset), StillLayers> Cache = new();
 
-        g.Restore(st);
+        public readonly Bitmap Under, Over;
+        readonly int margin;
+
+        StillLayers(float side, float dx, float dy, SmoothingMode smoothing, PixelOffsetMode offset)
+        {
+            margin = (int)Math.Ceiling(side / 2 * (Reach - 1)) + 1;
+            var n = (int)Math.Ceiling(side) + 2 * margin + 1;
+            Bitmap Paint(Action<Graphics> draw)
+            {
+                var bmp = new Bitmap(n, n, PixelFormat.Format32bppPArgb);
+                using var g = Graphics.FromImage(bmp);
+                g.SmoothingMode = smoothing;
+                g.PixelOffsetMode = offset;
+                g.TranslateTransform(margin + dx, margin + dy);
+                ToDesign(g, side);
+                draw(g);
+                return bmp;
+            }
+            Under = Paint(g =>
+            {
+                DrawHousing(g);
+                DrawGearRing(g);
+                DrawCavity(g);
+            });
+            Over = Paint(DrawGlass);
+        }
+
+        /// g 上方块左上角落在哪个整数像素（X, Y）、用哪组图；g 不是纯平移或存满了返回 null
+        public static (StillLayers Layers, int X, int Y)? For(Graphics g, float side)
+        {
+            if (g.PageUnit is not (GraphicsUnit.Display or GraphicsUnit.Pixel) || g.PageScale != 1) return null;
+            float[] m;
+            using (var transform = g.Transform) m = transform.Elements;
+            if (m[0] != 1 || m[1] != 0 || m[2] != 0 || m[3] != 1) return null;
+            int x = (int)Math.Floor(m[4]), y = (int)Math.Floor(m[5]);
+            float dx = m[4] - x, dy = m[5] - y;
+            var key = (side, dx, dy, g.SmoothingMode, g.PixelOffsetMode);
+            lock (Cache)
+            {
+                if (!Cache.TryGetValue(key, out var layers))
+                {
+                    if (Cache.Count >= MaxCached) return null;
+                    Cache[key] = layers = new StillLayers(side, dx, dy, g.SmoothingMode, g.PixelOffsetMode);
+                }
+                return (layers, x, y);
+            }
+        }
+
+        /// 把 layer 按设备像素 1:1 贴到方块左上角 (x, y)。GDI+ 的图同一时刻只能一个线程画，锁住
+        public void Blit(Graphics g, Bitmap layer, int x, int y)
+        {
+            GraphicsState st = g.Save();
+            g.ResetTransform();
+            g.InterpolationMode = InterpolationMode.NearestNeighbor;
+            g.PixelOffsetMode = PixelOffsetMode.Half;
+            g.CompositingMode = CompositingMode.SourceOver;
+            lock (layer)
+                g.DrawImage(layer, new Rectangle(x - margin, y - margin, layer.Width, layer.Height),
+                            0, 0, layer.Width, layer.Height, GraphicsUnit.Pixel);
+            g.Restore(st);
+        }
     }
 
     /// 外壳：拉丝金属环 + 刻度 + 6 颗螺丝 + 一圈橙色余光
@@ -210,12 +307,16 @@ internal static class MechEye
         }
     }
 
-    /// 棘轮齿圈：48 齿，一格一格转
-    private static void DrawGear(Graphics g, double angle)
+    /// 棘轮齿圈的环：转起来看不出来，画进不动的底层
+    private static void DrawGearRing(Graphics g)
     {
-        using (var body = Ring(92, 80))
-            FillSolid(g, body, Rgb(0x2A2E35));
+        using var body = Ring(92, 80);
+        FillSolid(g, body, Rgb(0x2A2E35));
+    }
 
+    /// 棘轮齿圈的齿：48 齿，一格一格转；齿根那圈线压在齿上，跟着齿每帧画
+    private static void DrawTeeth(Graphics g, double angle)
+    {
         using var teeth = new GraphicsPath();
         for (int k = 0; k < 48; k++)
         {

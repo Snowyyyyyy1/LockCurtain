@@ -3,6 +3,7 @@
 // 规则存在 %LOCALAPPDATA%\LockCurtain\rules.json，格式和 Mac 版一样，设置窗口改完立即保存。
 // 每 5 秒采集一次系统状态，交给 RuleTrigger 做边沿检测，命中就进入离开模式。
 // 采集在后台线程做（powercfg 要起一个进程），判断和触发回到 UI 线程。
+// 先采便宜的（空闲、时间、电源），只有便宜条件已经成立、又用到进程 / 阻止睡眠的规则，才去枚举进程、跑 powercfg（RuleFacts.Needs）。
 // 锁屏期间冻结：不更新状态也不触发，见 Rules.cs。
 
 using System.Diagnostics;
@@ -46,13 +47,17 @@ internal static class SystemFacts
 {
     static readonly HashSet<string> None = new();
 
-    /// 进程列表、阻止睡眠都要多花点时间，只在有规则用到时才收集
-    public static RuleFacts Collect(bool processes, bool sleepBlockers) => new(
-        IdleSeconds(),
-        processes ? Running() : None,
-        sleepBlockers ? SleepBlockers.Snapshot()?.Programs.Select(b => b.Name).ToHashSet() ?? None : None,
-        DateTime.Now,
-        OnACPower());
+    /// 进程列表、阻止睡眠都要多花点时间：先采便宜的，再按 Needs 只收集还可能命中的规则用得到的
+    public static RuleFacts Collect(IReadOnlyList<CurtainRule> rules)
+    {
+        var cheap = new RuleFacts(IdleSeconds(), None, None, DateTime.Now, OnACPower());
+        var (processes, sleepBlockers) = cheap.Needs(rules);
+        return cheap with
+        {
+            Running = processes ? Running() : None,
+            SleepBlockers = sleepBlockers ? SleepBlockers.Snapshot()?.Programs.Select(b => b.Name).ToHashSet() ?? None : None,
+        };
+    }
 
     /// 距上一次键盘 / 鼠标输入的秒数。GetLastInputInfo 也算合成输入，和 Mac 版 hidSystemState 一样
     public static double IdleSeconds() => unchecked(Native.GetTickCount() - Native.LastInputTick()) / 1000.0;
@@ -100,12 +105,14 @@ internal sealed class RuleEngine
             trigger = new();
             return;
         }
+        // 锁屏期间 Step 不更新也不触发（见 Rules.cs），不用采集
+        if (Session.IsLocked()) return;
         checking = true;
         try
         {
-            // 只为开着的规则收集：枚举进程、跑 powercfg 都不便宜
-            bool processes = enabled.Any(r => r.Processes != null), blockers = enabled.Any(r => r.SleepBlockers != null);
-            var facts = await Task.Run(() => SystemFacts.Collect(processes, blockers));
+            // 后台线程读的是副本：设置窗口会在 UI 线程上原地改规则
+            var snapshot = enabled.Select(r => r.Clone()).ToList();
+            var facts = await Task.Run(() => SystemFacts.Collect(snapshot));
             var fired = trigger.Step(store.Rules, facts, frozen: Session.IsLocked());
             if (fired.Count == 0) return;
             Log.Write($"rule fired: {fired[0].Name}");

@@ -32,6 +32,8 @@ internal sealed partial class TrayApp : ApplicationContext
     SettingsWindow? settings;
     /// 配对手机（蓝牙）：手机盖上 / 撤下幕布
     readonly PhoneLink phone;
+    /// 设置里的「盖上幕布」快捷键
+    readonly GlobalHotkey hotkey;
     PairingForm? pairing;
     GuideForm? guide;
     readonly SynchronizationContext ui;
@@ -78,6 +80,12 @@ internal sealed partial class TrayApp : ApplicationContext
         keepAwake.Changed += phone.ReportKeepAwake;
         // UI 线程超过 2 秒没处理消息就写进 ble.log（连同蓝牙的状态）
         new UiWatchdog(ui, phone.DescribeState).Start();
+        hotkey = new GlobalHotkey(() =>
+        {
+            if (overlay.Mode != null) return;
+            Log.Write("快捷键 -> 盖上幕布");
+            overlay.Show(CurtainMode.Away);
+        });
         server.Start();
         ruleEngine.Start();
         if (phone.IsPaired) phone.Prepare();
@@ -99,6 +107,7 @@ internal sealed partial class TrayApp : ApplicationContext
         guide?.Close();
         keepAwake.Dispose();
         settings?.Close();
+        hotkey.Dispose();
         pairing?.Close();
         overlay.Hide();
         server.Stop();
@@ -209,7 +218,7 @@ internal sealed partial class TrayApp : ApplicationContext
     {
         if (settings == null)
         {
-            settings = new SettingsWindow(rules, () => overlay.Show(CurtainMode.Away), phone, keepAwake, ShowPairing, ShowGuide);
+            settings = new SettingsWindow(rules, () => overlay.Show(CurtainMode.Away), phone, keepAwake, hotkey, ShowPairing, ShowGuide);
             settings.FormClosed += (_, _) => settings = null;
         }
         if (page != null) settings.Select(page);

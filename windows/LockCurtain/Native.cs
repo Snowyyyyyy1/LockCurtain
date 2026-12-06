@@ -171,6 +171,37 @@ internal static class Native
     /// 被 DWM 藏起来的窗口（别的虚拟桌面上的、挂起的 UWP 窗口）：可见，但屏幕上看不到
     public static bool IsCloaked(nint hwnd) => DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out var cloaked, sizeof(int)) == 0 && cloaked != 0;
 
+    // MARK: - 显示器 DPI（还没建窗口时，按屏预画背景用）
+    public const uint MONITOR_DEFAULTTONEAREST = 2;
+    public const int MDT_EFFECTIVE_DPI = 0;
+
+    [DllImport("user32.dll")]
+    public static extern nint MonitorFromRect(ref RECT rect, uint flags);
+
+    [DllImport("shcore.dll")]
+    public static extern int GetDpiForMonitor(nint monitor, int type, out uint dpiX, out uint dpiY);
+
+    /// 这块屏的有效 DPI（每显示器 DPI 下，建在这块屏上的窗口的 DeviceDpi）；拿不到返回 null
+    public static uint? ScreenDpi(Rectangle bounds)
+    {
+        var r = new RECT { Left = bounds.Left, Top = bounds.Top, Right = bounds.Right, Bottom = bounds.Bottom };
+        var monitor = MonitorFromRect(ref r, MONITOR_DEFAULTTONEAREST);
+        return monitor != 0 && GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, out var dpi, out _) == 0 ? dpi : null;
+    }
+
+    // MARK: - 全局快捷键
+    public const int WM_HOTKEY = 0x0312;
+    public const uint MOD_ALT = 0x0001;
+    public const uint MOD_CONTROL = 0x0002;
+    public const uint MOD_SHIFT = 0x0004;
+    public const uint MOD_NOREPEAT = 0x4000;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool RegisterHotKey(nint hwnd, int id, uint modifiers, uint vk);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool UnregisterHotKey(nint hwnd, int id);
+
     // MARK: - 托盘菜单和浮窗
     public const uint MF_STRING = 0x0000;
     public const uint MF_GRAYED = 0x0001;

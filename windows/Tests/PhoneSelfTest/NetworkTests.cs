@@ -125,9 +125,9 @@ internal static class NetworkTests
 
         // 白名单
         var allowed = new[] { "ping", "away", "awake:off", "awake:1h", "awake:2h", "awake:5h", "awake:always", "AWAKE:1H", "name:iPhone", "name:" };
-        var denied = new[] { "hide", "lift", "unpair", "preview", "settings", "status", "awake:3h", "awake:", "pair", "away ", "", "n1:x", "nam:e" };
+        var denied = new[] { "hide", "lift", "lift-poll", "LIFT-POLL", "unpair", "preview", "settings", "status", "awake:3h", "awake:", "pair", "away ", "", "n1:x", "nam:e" };
         check(allowed.All(NetworkPolicy.Allows), "白名单：ping / away / awake:* / name: 放行");
-        check(denied.All(c => !NetworkPolicy.Allows(c)), "白名单：撤下、解除配对、预览、设置、其他一律不放");
+        check(denied.All(c => !NetworkPolicy.Allows(c)), "白名单：撤下、lift-poll、解除配对、预览、设置、其他一律不放");
     }
 
     // MARK: - 2. 权威端

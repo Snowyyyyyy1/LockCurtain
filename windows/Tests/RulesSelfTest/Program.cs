@@ -1,4 +1,4 @@
-// RulesSelfTest —— 验证 windows/LockCurtain/Rules.cs 的条件判断、摘要和边沿触发
+// RulesSelfTest —— 验证 windows/LockCurtain/Rules.cs 的条件判断、摘要、边沿触发和按需采集（RuleFacts.Needs）
 //
 // 运行（在 Mac 上也能跑，不需要 Windows）：
 //   cd windows/Tests/RulesSelfTest && dotnet run
@@ -90,6 +90,44 @@ _ = v.Step(new[] { app }, Facts(running: Array.Empty<string>()));
 _ = v.Step(new[] { app }, Facts(running: new[] { "claude" }));          // 已触发，人回来撤掉遮罩，然后锁屏
 Check(v.Step(new[] { app }, Facts(running: new[] { "claude" }), frozen: true).Count == 0, "锁屏中 -> 不触发");
 Check(v.Step(new[] { app }, Facts(running: new[] { "claude" })).Count == 0, "解锁后条件仍成立 -> 不触发（不绕死循环）");
+
+Console.WriteLine("== 按需采集（RuleFacts.Needs）==");
+var idleAgent = new CurtainRule { Name = "空闲 5 分钟且 claude 开着", IdleMinutes = 5, Processes = new List<string> { "claude" } };
+var nightBlock = new CurtainRule { Name = "夜里有程序阻止睡眠", TimeWindow = night, SleepBlockers = new List<string>() };
+var both = new[] { idleAgent, nightBlock };
+Check(Facts(idle: 10).Needs(both) == (false, false), "空闲不足、不在时间段 -> 进程和 powercfg 都不用采");
+Check(Facts(idle: 300).Needs(both) == (true, false), "空闲够了 -> 只采进程");
+Check(Facts(idle: 10, now: At(25, 23, 30)).Needs(both) == (false, true), "进了时间段 -> 只跑 powercfg");
+Check(Facts(idle: 300, ac: false).Needs(new[] { new CurtainRule { Processes = new List<string> { "claude" }, RequireACPower = true } })
+      == (false, false), "要求接电源但在用电池 -> 不用采进程");
+Check(Facts(idle: 9999).Needs(new[] { new CurtainRule { Enabled = false, Processes = new List<string> { "claude" } } }) == (false, false),
+      "禁用的规则 -> 不用采");
+// 不要的那项传空集合，边沿检测和全量采集一模一样：同一串状态喂两个 RuleTrigger，每一步触发的规则都相同
+RuleFacts Trimmed(RuleFacts full)
+{
+    var cheap = full with { Running = new HashSet<string>(), SleepBlockers = new HashSet<string>() };
+    var (p, b) = cheap.Needs(both);
+    return cheap with { Running = p ? full.Running : cheap.Running, SleepBlockers = b ? full.SleepBlockers : cheap.SleepBlockers };
+}
+var sequence = new[]
+{
+    Facts(idle: 10, running: new[] { "claude" }, blockers: new[] { "vlc" }),
+    Facts(idle: 400, running: Array.Empty<string>(), blockers: new[] { "vlc" }),
+    Facts(idle: 400, running: new[] { "claude" }, blockers: new[] { "vlc" }),
+    Facts(idle: 10, running: new[] { "claude" }, blockers: new[] { "vlc" }, now: At(25, 23, 10)),
+    Facts(idle: 10, running: new[] { "claude" }, blockers: Array.Empty<string>(), now: At(25, 23, 20)),
+    Facts(idle: 10, running: new[] { "claude" }, blockers: new[] { "vlc" }, now: At(25, 23, 30)),
+};
+RuleTrigger fullTrigger = new(), trimmedTrigger = new();
+var same = true;
+var firedCount = 0;
+foreach (var f in sequence)
+{
+    var full = fullTrigger.Step(both, f);
+    firedCount += full.Count;
+    same &= full.Select(x => x.Id).SequenceEqual(trimmedTrigger.Step(both, Trimmed(f)).Select(x => x.Id));
+}
+Check(same && firedCount == 3, "按需采集的每一步触发结果和全量采集相同（这串状态触发 3 次）");
 
 Console.WriteLine(failures == 0
     ? $"全部通过（共 {total} 项）"

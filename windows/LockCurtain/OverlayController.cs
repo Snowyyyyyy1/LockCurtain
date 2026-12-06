@@ -13,6 +13,9 @@
 //   5. 配对的手机撤下（LiftFromPhone）—— 签名、新鲜、走近都验过，只撤遮罩、不锁屏
 //
 // 安全约束和 Mac 版一样：离开模式下任何撤遮罩的路径都先锁屏，不会露出已解锁的桌面。
+// 等锁屏确认的那几秒，幕布上的提示换成「正在锁屏…」，人知道按键起作用了。
+//
+// 背景：程序画的图和模糊壁纸存在 SharedCache 里，几块屏同时画；启动时和换背景时先预画好，盖上时直接贴。
 
 using System.Diagnostics;
 using Microsoft.Win32;
@@ -24,6 +27,13 @@ internal enum CurtainMode { Preview, Away }
 internal sealed class OverlayController
 {
     const int MaxUnguardedSeconds = 120;
+    /// 离开模式下真人回来、等锁屏确认的这几秒里，幕布上那行提示换成它
+    const string LockingSubtitle = "正在锁屏…";
+
+    /// 模糊壁纸（1/4 的小图）按 (屏, 壁纸, 屏的位置, 窗口尺寸) 缓存，壁纸没换就不重新模糊。
+    /// WallpaperInfo 是 record，比的是图片对象：同一个文件没改过时 Wallpaper.Load 给的是缓存里同一个 Image，
+    /// 所以「路径 + 修改时间」没变就对得上；铺法、底色变了也对不上。位置要算进来：跨屏铺法每块屏取的是不同的一块
+    static readonly SharedCache<(string Device, WallpaperInfo Wallpaper, Rectangle Bounds, Size Size), Bitmap> Blurred = new(capacity: 4);
 
     readonly List<OverlayForm> forms = new();
     readonly InputFilter input = new();
@@ -55,10 +65,33 @@ internal sealed class OverlayController
         };
         SystemEvents.DisplaySettingsChanged += (_, _) => ui.Post(_ =>
         {
-            if (forms.Count == 0) return;
+            // 没盖着时按新的屏幕布局重新预画；盖着时重建窗口，背景跟着按新尺寸画
+            if (forms.Count == 0)
+            {
+                Prewarm();
+                return;
+            }
             rebuildTimer.Stop();
             rebuildTimer.Start();
         }, null);
+        var prewarmed = Settings.Current.CurtainBackground;
+        Settings.Changed += () =>
+        {
+            if (Settings.Current.CurtainBackground == prewarmed) return;
+            prewarmed = Settings.Current.CurtainBackground;
+            Prewarm();
+        };
+        Prewarm();
+    }
+
+    /// 程序画的背景按每块屏的像素尺寸和 DPI 先在后台画好，第一次盖上就不用先黑一下（换背景时扔掉旧背景的图）
+    static void Prewarm()
+    {
+        var sizes = new List<(int, int, float)>();
+        foreach (var screen in Screen.AllScreens)
+            if (Native.ScreenDpi(screen.Bounds) is { } dpi)
+                sizes.Add((screen.Bounds.Width, screen.Bounds.Height, dpi / 96f));
+        Settings.Current.CurtainBackground.PrewarmRendered(sizes);
     }
 
     // MARK: - 显示
@@ -106,35 +139,42 @@ internal sealed class OverlayController
     }
 
     /// 壁纸类先读壁纸文件；模糊壁纸再按系统铺法画整屏、缩小、模糊。程序画的图按每块屏的像素尺寸和缩放比例画。
-    /// 都在后台线程，一块屏一块屏来（多块屏可能共用缓存里的同一张壁纸）。纯黑什么也不用做
+    /// 每块屏同时在后台线程上画（多块屏可能共用缓存里的同一张壁纸，PaintWallpaper 锁着它）；
+    /// 程序画的图和模糊壁纸缓存里有就同步贴上，窗口第一次绘制时已经有背景。纯黑什么也不用做
     static async Task ApplyBackgroundAsync(List<OverlayForm> targets, CurtainBackground background)
     {
         if (background == CurtainBackground.Black) return;
         var clock = Stopwatch.StartNew();
-        var screens = targets.Select(f => (Form: f, Bounds: f.Display.Bounds, f.ClientSize, Scale: f.DeviceDpi / 96f)).ToList();
-        if (background.UsesWallpaper())
-        {
-            var wallpapers = await Task.Run(() => Wallpaper.Load(targets.Select(f => f.Display).ToList()));
-            foreach (var (form, bounds, size, _) in screens)
-            {
-                if (!wallpapers.TryGetValue(form.Display.DeviceName, out var wallpaper)) continue;
-                if (background == CurtainBackground.Wallpaper)
-                {
-                    if (!form.IsDisposed) form.SetWallpaper(wallpaper);
-                    continue;
-                }
-                form.SetBackgroundImage(await Task.Run(() =>
-                {
-                    using var full = OverlayForm.RenderWallpaper(wallpaper, bounds, size);
-                    return CurtainBackgrounds.Blur(full);
-                }));
-            }
-        }
-        else
-            foreach (var (form, _, size, scale) in screens)
-                if (await Task.Run(() => background.Render(size.Width, size.Height, scale)) is { } image)
-                    form.SetBackgroundImage(image);
+        var wallpapers = background.UsesWallpaper()
+            ? await Task.Run(() => Wallpaper.Load(targets.Select(f => f.Display).ToList()))
+            : null;
+        await Task.WhenAll(targets.Select(f => ApplyBackgroundAsync(f, background, wallpapers)));
         Log.Write($"background {background} ready in {clock.ElapsedMilliseconds} ms");
+    }
+
+    /// 一块屏的背景。窗口的尺寸和 DPI 在 UI 线程上先读好；wallpapers 只在壁纸类背景时有
+    static async Task ApplyBackgroundAsync(OverlayForm form, CurtainBackground background, Dictionary<string, WallpaperInfo>? wallpapers)
+    {
+        Rectangle bounds = form.Display.Bounds;
+        Size size = form.ClientSize;
+        Lease<Bitmap>? image;
+        if (wallpapers == null)
+            image = await background.AcquireRendered(size.Width, size.Height, form.DeviceDpi / 96f);
+        else
+        {
+            if (!wallpapers.TryGetValue(form.Display.DeviceName, out var wallpaper)) return;
+            if (background == CurtainBackground.Wallpaper)
+            {
+                if (!form.IsDisposed) form.SetWallpaper(wallpaper);
+                return;
+            }
+            image = await Blurred.Acquire((form.Display.DeviceName, wallpaper, bounds, size), () =>
+            {
+                using var full = OverlayForm.RenderWallpaper(wallpaper, bounds, size);
+                return CurtainBackgrounds.Blur(full);
+            });
+        }
+        if (image != null) form.SetBackgroundImage(image);
     }
 
     // MARK: - 隐藏
@@ -181,6 +221,8 @@ internal sealed class OverlayController
         {
             if (!Session.IsLocked())
             {
+                // 锁屏要等系统确认（最多 5 秒），先让人看到按键起作用了
+                foreach (var f in forms) f.ShowSubtitle(LockingSubtitle);
                 var ok = Native.LockWorkStation();
                 Log.Write($"LockWorkStation -> {ok}");
                 for (var i = 0; ok && i < 50 && !Session.IsLocked(); i++) await Task.Delay(100);
