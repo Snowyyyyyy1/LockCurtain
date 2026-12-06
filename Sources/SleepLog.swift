@@ -1,4 +1,10 @@
-// SleepLog.swift —— 解析 `pmset -g log` 的电源断言和睡眠/唤醒事件，并读取该命令的输出
+// SleepLog.swift —— 读电源断言和睡眠/唤醒事件：直接读 powerd 的 ASL 文件，读不到再退回解析 `pmset -g log`
+//
+// 快路径（SleepLogReader.readRecentLog）：/private/var/log/powermanagement/YYYY.MM.DD.asl 是 powerd 写的
+// 二进制 ASL 文件，`pmset -g log` 的内容和它们一一对得上。直接按 ASL 键取字段（SleepLogASL），不用跑 pmset、
+// 不用正则；读过的记录按 ASLMessageID 记住，下次只读更新的（SleepLogASLCache）。
+// 实测（2026-12-06，macOS 27.2，最近 25 小时约 1.3 万条断言）：冷读 361 ms、热读 1 ms 以内，pmset 要 4.9 秒再加解析 0.4 秒；
+// 算出的 24 小时账本和解析 pmset 文本的完全一样。ASL 还多读到进程名带括号的断言（如「T3 Code (Nightly)」），文本正则漏掉了它们。
 //
 // 移植自 mac-sleep-doctor 的 Sources/Models/PowerLog.swift（只保留断言与睡眠/唤醒事件）、
 // Sources/Clients/PowerLogParser.swift、Sources/Clients/PowerLogClient.swift（readLog 部分，改为同步）。
@@ -14,6 +20,7 @@
 // 否则跨夏令时切换时，同一块墙上时间会被解析错。
 
 import Foundation
+import asl
 
 /// 日志中的一条断言记录。
 struct AssertionLogEntry: Sendable, Hashable {
@@ -296,8 +303,204 @@ enum SleepLogError: Error {
     case undecodableOutput(Int)
 }
 
-/// 同步运行 `pmset -g log`，返回原始文本。不需要特权，不做缓存。
+// MARK: - ASL 字段
+
+/// 一条 ASL 记录换成断言或睡眠/唤醒事件。字段名是 powerd 写的键（见文件头的实测说明）
+enum SleepLogASL {
+    enum Record: Sendable, Hashable {
+        case assertion(AssertionLogEntry)
+        /// 事件的 duration 先填 0，SleepLogASLCache 按下一条事件补上（和 pmset 的「N secs」一样）
+        case event(SleepEvent)
+
+        var timestamp: Date {
+            switch self {
+            case .assertion(let a): a.timestamp
+            case .event(let e): e.timestamp
+            }
+        }
+    }
+
+    static let domainKey = "com.apple.iokit.domain"
+
+    /// 只认 Assertions / Sleep / DarkWake / Wake 四个 domain；字段缺了或对不上返回 nil
+    static func record(_ f: [String: String]) -> Record? {
+        guard let domain = f[domainKey], let time = f["Time"].flatMap(Double.init) else { return nil }
+        let date = Date(timeIntervalSince1970: time.rounded(.down))
+        switch domain {
+        case "Assertions":
+            guard let pid = f["Process"].flatMap({ pid_t($0) }),
+                  let actionRaw = f["Action"], let type = f["AssertType"], let id = f["AssertId"] else { return nil }
+            // 未知动作词和文本解析一样当作 .created（宁可多记，也不漏记）
+            return .assertion(AssertionLogEntry(
+                timestamp: date, pid: pid, processName: f["ProcessName"] ?? "",
+                action: AssertionLogEntry.Action(rawValue: actionRaw) ?? .created,
+                type: type, name: f["AssertName"] ?? "",
+                reportedDuration: f["AssertAge"].flatMap(age) ?? 0, assertionID: id))
+        case "Sleep", "DarkWake", "Wake":
+            guard let kind = SleepEvent.Kind(rawValue: domain), let message = f["Message"],
+                  let reason = reason(message, kind: kind) else { return nil }
+            return .event(SleepEvent(timestamp: date, kind: kind, reason: reason, duration: 0,
+                                     powerSource: f["powersource"], batteryPercent: f["batterypercentage"].flatMap { Int($0) }))
+        default:
+            return nil
+        }
+    }
+
+    /// `HH:MM:SS`（可能带尾随空格）→ 秒
+    static func age(_ text: String) -> Double? {
+        let parts = text.trimmingCharacters(in: .whitespaces).split(separator: ":")
+        guard parts.count == 3, let h = Int(parts[0]), let m = Int(parts[1]), let s = Int(parts[2]) else { return nil }
+        return Double(h * 3600 + m * 60 + s)
+    }
+
+    /// 和 SleepLogParser 取同样的原因：
+    ///   Sleep：`Entering Sleep state due to 'Clamshell Sleep':TCPKeepAlive=active` → 引号里的
+    ///   DarkWake / Wake：`DarkWake from Deep Idle [CDNP] : due to smc.sysState.Wake(0x70070000) wifibt/` → due to 之后的
+    ///   （pmset 在后面拼上 ` Using BATT (Charge:79%)`，ASL 里电源和电量是单独的键）
+    static func reason(_ message: String, kind: SleepEvent.Kind) -> String? {
+        guard let due = message.range(of: "due to ") else { return nil }
+        let rest = message[due.upperBound...]
+        if kind == .sleep {
+            guard rest.first == "'", let close = rest.dropFirst().firstIndex(of: "'") else { return nil }
+            return String(rest[rest.index(after: rest.startIndex)..<close])
+        }
+        let text = rest.trimmingCharacters(in: .whitespaces)
+        return text.isEmpty ? nil : text
+    }
+}
+
+/// 读过的 ASL 记录：按 ASLMessageID 递增追加，窗口外的剪掉。纯数据，测试直接喂记录
+struct SleepLogASLCache: Sendable {
+    private(set) var lastID: UInt64 = 0
+    private(set) var records: [SleepLogASL.Record] = []
+
+    /// 合并 id 比 lastID 大的新记录（按 id 升序传进来），再剪掉 since 之前的
+    mutating func merge(_ batch: [(id: UInt64, record: SleepLogASL.Record)], since: Date) {
+        for (id, record) in batch where id > lastID {
+            records.append(record)
+            lastID = id
+        }
+        if let keep = records.firstIndex(where: { $0.timestamp >= since }) {
+            records.removeFirst(keep)
+        } else {
+            records.removeAll()
+        }
+    }
+
+    /// 换成 SleepLog。睡眠和后台唤醒的时长 = 到下一条事件的秒数（最后一条为 0），和 pmset 的「N secs」一样；
+    /// pmset 的 Wake 行不带时长，这里也记 0
+    func log(parsedAt: Date = Date()) -> SleepLog {
+        var log = SleepLog()
+        log.parsedAt = parsedAt
+        log.sourceLineCount = records.count
+        for r in records {
+            switch r {
+            case .assertion(let a): log.assertions.append(a)
+            case .event(let e): log.events.append(e)
+            }
+        }
+        for i in log.events.indices {
+            let e = log.events[i]
+            guard e.kind != .wake, i + 1 < log.events.count else { continue }
+            let next = log.events[i + 1].timestamp.timeIntervalSince(e.timestamp)
+            log.events[i] = SleepEvent(timestamp: e.timestamp, kind: e.kind, reason: e.reason, duration: next,
+                                       powerSource: e.powerSource, batteryPercent: e.batteryPercent)
+        }
+        return log
+    }
+}
+
+/// 读电源日志。readRecentLog 读 ASL 文件（快），读不到退回 readSystemLog（跑 pmset）
 enum SleepLogReader {
+    static let aslDirectory = "/private/var/log/powermanagement"
+
+    /// 增量缓存，后台线程读，锁住
+    private static let aslLock = NSLock()
+    private static var aslCache = SleepLogASLCache()
+    private static var aslFiles: [String: FileStamp] = [:]
+
+    private struct FileStamp: Equatable {
+        let size: UInt64
+        let modified: Date
+    }
+
+    /// since 到现在的断言和睡眠/唤醒事件。先读 ASL 文件；目录打不开或一个文件都读不了时，
+    /// 退回跑 `pmset -g log` 再解析文本
+    static func readRecentLog(since: Date) throws -> SleepLog {
+        if let log = readASL(since: since) { return log }
+        NSLog("SleepLog: 读不了 %@，退回 pmset -g log", aslDirectory)
+        return SleepLogParser.parse(try readSystemLog(), since: since)
+    }
+
+    /// 文件按日期命名（powerd 用系统时区），往前多取两天，不管本进程的时区；记录本身用 Time 键筛
+    private static func aslPaths(since: Date) -> [String]? {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: aslDirectory) else { return nil }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy.MM.dd"
+        let floor = f.string(from: since.addingTimeInterval(-2 * 86_400))
+        return names.filter { $0.hasSuffix(".asl") && $0.count == 14 && String($0.prefix(10)) >= floor }
+            .sorted()
+            .map { aslDirectory + "/" + $0 }
+    }
+
+    /// nil = 目录打不开或一个文件都读不了（调用方退回 pmset）
+    static func readASL(since: Date) -> SleepLog? {
+        guard let paths = aslPaths(since: since), !paths.isEmpty else { return nil }
+        aslLock.lock()
+        defer { aslLock.unlock() }
+        var opened = 0
+        var batch: [(id: UInt64, record: SleepLogASL.Record)] = []
+        for path in paths {
+            let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+            let stamp = FileStamp(size: (attrs?[.size] as? NSNumber)?.uint64Value ?? 0,
+                                  modified: attrs?[.modificationDate] as? Date ?? .distantPast)
+            // 没变过的文件里没有新记录，不打开
+            if aslFiles[path] == stamp { opened += 1; continue }
+            guard let records = search(path, since: since, after: aslCache.lastID) else { continue }
+            opened += 1
+            aslFiles[path] = stamp
+            batch += records
+        }
+        guard opened > 0 else { return nil }
+        aslFiles = aslFiles.filter { paths.contains($0.key) }
+        batch.sort { $0.id < $1.id }
+        aslCache.merge(batch, since: since)
+        return aslCache.log()
+    }
+
+    /// asl_open_path 的只读选项（头文件里的宏 Swift 导不进来）
+    private static let aslOpenRead: UInt32 = 0x8000_0000
+
+    /// 一个 ASL 文件里 Time >= since、ASLMessageID > after 的记录；打不开返回 nil
+    private static func search(_ path: String, since: Date, after: UInt64) -> [(id: UInt64, record: SleepLogASL.Record)]? {
+        guard let file = asl_open_path(path, aslOpenRead) else { return nil }
+        defer { asl_release(file) }
+        guard let query = asl_new(UInt32(ASL_TYPE_QUERY)) else { return nil }
+        defer { asl_release(query) }
+        let numeric = UInt32(ASL_QUERY_OP_NUMERIC)
+        asl_set_query(query, ASL_KEY_TIME, String(Int(since.timeIntervalSince1970)), numeric | UInt32(ASL_QUERY_OP_GREATER_EQUAL))
+        if after > 0 {
+            asl_set_query(query, ASL_KEY_MSG_ID, String(after), numeric | UInt32(ASL_QUERY_OP_GREATER))
+        }
+        guard let results = asl_search(file, query) else { return [] }
+        defer { asl_release(results) }
+        let keys = ["Time", SleepLogASL.domainKey, "Process", "ProcessName", "Action", "AssertType", "AssertName",
+                    "AssertAge", "AssertId", "Message", "powersource", "batterypercentage"]
+        var out: [(id: UInt64, record: SleepLogASL.Record)] = []
+        while let m = asl_next(results) {
+            guard let idText = asl_get(m, ASL_KEY_MSG_ID), let id = UInt64(String(cString: idText)) else { continue }
+            // 先看 domain，别的几十种（唤醒请求、统计…）不取其余字段
+            guard let domain = asl_get(m, SleepLogASL.domainKey).map({ String(cString: $0) }),
+                  ["Assertions", "Sleep", "DarkWake", "Wake"].contains(domain) else { continue }
+            var fields: [String: String] = [:]
+            for k in keys { if let v = asl_get(m, k) { fields[k] = String(cString: v) } }
+            if let record = SleepLogASL.record(fields) { out.append((id, record)) }
+        }
+        return out
+    }
+
+    /// 同步运行 `pmset -g log`，返回原始文本。不需要特权，不做缓存。
     static func readSystemLog() throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")

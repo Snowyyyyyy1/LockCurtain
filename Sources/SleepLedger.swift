@@ -1,6 +1,6 @@
 // SleepLedger.swift —— 过去 24 小时：睡了多久，醒着的时候被哪些 app 拦着没睡
 //
-// 数据来自 `pmset -g log`（SleepLog.swift）。实测 2026-10-26（macOS 27.2，最近 25 小时的日志）：
+// 数据来自 powerd 的电源日志（SleepLog.swift：直接读 ASL 文件，读不到退回 `pmset -g log`）。实测 2026-10-26（macOS 27.2，最近 25 小时的日志）：
 //   - 九成以上的断言只有 Released 一行、没有 Created，区间只能按「释放时刻 − 行里的持续时长」倒推
 //   - Summary 行定期列出还开着的断言，时长是到这一行为止已经开了多久
 //   - Sleep 行的「N secs」就是这次睡了多久，和下一条 DarkWake / Wake 的时刻对得上
@@ -100,7 +100,7 @@ extension SleepLedger {
     }
 }
 
-/// 面板打开时读一次；pmset 要跑 3～4 秒，所以放到后台，5 分钟内不重读
+/// 面板打开时读一次，放到后台，5 分钟内不重读。读 ASL 文件只要几毫秒；退回 pmset 时要 3～4 秒
 @MainActor
 final class SleepLedgerStore: ObservableObject {
     @Published private(set) var ledger: SleepLedger?
@@ -120,7 +120,7 @@ final class SleepLedgerStore: ObservableObject {
         Task.detached(priority: .utility) {
             let result = Result { () throws -> SleepLedger in
                 let now = Date()
-                let log = SleepLogParser.parse(try SleepLogReader.readSystemLog(), since: now.addingTimeInterval(-25 * 3600))
+                let log = try SleepLogReader.readRecentLog(since: now.addingTimeInterval(-25 * 3600))
                 let services = SleepBlockers.runningServiceNames()
                 return SleepLedger.compute(log, now: now, isAlive: { kill($0, 0) == 0 || errno == EPERM },
                                            isService: services.contains)

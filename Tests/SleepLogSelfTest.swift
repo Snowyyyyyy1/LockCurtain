@@ -344,5 +344,75 @@ do {
     check(l.services.map(\.id) == ["coreaudiod"] && l.servicesTotal == 3600, "系统服务单独统计")
 }
 
+print("== SleepLogASL: 字段 ==")
+do {
+    // 字段取自本机 /private/var/log/powermanagement/2026.12.06.asl 的真实记录
+    let f = ["Time": "1796486407", "com.apple.iokit.domain": "Assertions", "Process": "754", "ProcessName": "T3 Code (Nightly)",
+             "Action": "Released", "AssertType": "PreventUserIdleSystemSleep", "AssertName": "NSURLSessionTask 6398F454",
+             "AssertAge": "01:02:03 ", "AssertId": "0xc0000931a", "Message": "[System: PrevIdle PrevDisp SysAct kDisp]"]
+    guard case .assertion(let a)? = SleepLogASL.record(f) else { fatalError("Assertions 记录没解析成断言") }
+    check(a.timestamp == Date(timeIntervalSince1970: 1796486407), "Time 是 1970 起的秒数")
+    check(a.pid == 754 && a.processName == "T3 Code (Nightly)", "Process / ProcessName（名字带括号也照收）")
+    check(a.action == .released && a.type == "PreventUserIdleSystemSleep" && a.name == "NSURLSessionTask 6398F454",
+          "Action / AssertType / AssertName")
+    check(a.reportedDuration == 3723 && a.assertionID == "0xc0000931a", "AssertAge 01:02:03 → 3723 秒（尾随空格不碍事）、AssertId")
+    var unknown = f; unknown["Action"] = "Frobnicated"
+    if case .assertion(let u)? = SleepLogASL.record(unknown) { check(u.action == .created, "未知动作词按 Created 处理") }
+    else { check(false, "未知动作词不丢弃") }
+    var noPID = f; noPID["Process"] = nil
+    check(SleepLogASL.record(noPID) == nil, "缺 Process 的断言丢弃")
+}
+check(SleepLogASL.age("00:00:00 ") == 0 && SleepLogASL.age("10:00:05") == 36005 && SleepLogASL.age("5") == nil, "AssertAge 解析")
+do {
+    let sleep = ["Time": "1796516828", "com.apple.iokit.domain": "Sleep", "powersource": "Batt", "batterypercentage": "80",
+                 "Message": "Entering Sleep state due to 'Clamshell Sleep':TCPKeepAlive=active"]
+    if case .event(let e)? = SleepLogASL.record(sleep) {
+        check(e.kind == .sleep && e.reason == "Clamshell Sleep", "Sleep：原因取单引号里的")
+        check(e.powerSource == "Batt" && e.batteryPercent == 80, "Sleep：电源和电量取单独的键")
+    } else { check(false, "Sleep 记录解析成事件") }
+    let dark = ["Time": "1796516885", "com.apple.iokit.domain": "DarkWake", "powersource": "BATT", "batterypercentage": "80",
+                "Message": "DarkWake from Deep Idle [CDNP] : due to smc.sysState.Wake(0x70070000) wifibt SMC.OutboxNotEmpty/"]
+    if case .event(let e)? = SleepLogASL.record(dark) {
+        check(e.kind == .darkWake && e.reason == "smc.sysState.Wake(0x70070000) wifibt SMC.OutboxNotEmpty/",
+              "DarkWake：原因是 due to 之后的全部（含斜杠）")
+    } else { check(false, "DarkWake 记录解析成事件") }
+    let wake = ["Time": "1796517808", "com.apple.iokit.domain": "Wake", "powersource": "AC", "batterypercentage": "80",
+                "Message": "DarkWake to FullWake from Deep Idle [CDNVAP] : due to Notification"]
+    if case .event(let e)? = SleepLogASL.record(wake) {
+        check(e.kind == .wake && e.reason == "Notification" && e.powerSource == "AC", "Wake：DarkWake to FullWake 变体")
+    } else { check(false, "Wake 记录解析成事件") }
+    check(SleepLogASL.record(["Time": "1", "com.apple.iokit.domain": "ClientWakeRequests"]) == nil, "别的 domain 不收")
+    check(SleepLogASL.record(["Time": "1", "com.apple.iokit.domain": "Sleep", "Message": "Entering Sleep state"]) == nil,
+          "没有 due to 的睡眠记录不收")
+}
+
+print("== SleepLogASLCache: 增量合并与剪枝 ==")
+do {
+    func ev(_ t: Double, _ kind: SleepEvent.Kind) -> SleepLogASL.Record {
+        .event(SleepEvent(timestamp: Date(timeIntervalSince1970: t), kind: kind, reason: "r", duration: 0,
+                          powerSource: nil, batteryPercent: nil))
+    }
+    func asrt(_ t: Double) -> SleepLogASL.Record {
+        .assertion(AssertionLogEntry(timestamp: Date(timeIntervalSince1970: t), pid: 1, processName: "p", action: .created,
+                                     type: "PreventSystemSleep", name: "n", reportedDuration: 0, assertionID: "0x1"))
+    }
+    var c = SleepLogASLCache()
+    c.merge([(10, asrt(100)), (11, ev(200, .sleep)), (12, ev(260, .darkWake)), (13, ev(300, .sleep))],
+            since: Date(timeIntervalSince1970: 50))
+    check(c.lastID == 13 && c.records.count == 4, "第一次合并全部收下，lastID 是最大的 id")
+    var log = c.log()
+    check(log.assertions.count == 1 && log.events.count == 3, "断言和事件分开")
+    check(log.events.map(\.duration) == [60, 40, 0], "事件时长 = 到下一条事件的秒数，最后一条为 0")
+    c.merge([(12, ev(260, .darkWake)), (14, ev(400, .wake))], since: Date(timeIntervalSince1970: 50))
+    check(c.lastID == 14 && c.records.count == 5, "已经收过的 id 不重复收")
+    log = c.log()
+    check(log.events.last?.kind == .wake && log.events.last?.duration == 0, "Wake 的时长和 pmset 一样记 0")
+    check(log.events[2].duration == 100, "新事件来了，上一条的时长跟着补上")
+    c.merge([], since: Date(timeIntervalSince1970: 250))
+    check(c.records.count == 3 && c.log().assertions.isEmpty, "窗口往前挪：早于 since 的剪掉")
+    c.merge([], since: Date(timeIntervalSince1970: 1000))
+    check(c.records.isEmpty && c.lastID == 14, "全部过期时清空，lastID 保留（不重读旧记录）")
+}
+
 if failures == 0 { print("全部通过") } else { print(String(failures) + " 项失败") }
 exit(failures == 0 ? 0 : 1)
