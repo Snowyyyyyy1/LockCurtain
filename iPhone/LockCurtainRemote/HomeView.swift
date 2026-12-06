@@ -95,8 +95,8 @@ struct HomeView: View {
             }
         }
         .safeAreaBar(edge: .bottom, spacing: 0) {
-            // 没连上的分段按经过时间算：每 5 秒重算一次（回前台时 foregroundCount 变了也立刻重算）
-            TimelineView(.periodic(from: .now, by: 5)) { _ in
+            // 没连上的分段按经过时间算：每 5 秒重算一次（回前台时 foregroundCount 变了也立刻重算）；连着时不重算
+            TimelineView(unlinkedSchedule) { _ in
                 let now = clockNow
                 if showsBottomBar(at: now) {
                     bottomBar(at: now)
@@ -143,36 +143,35 @@ struct HomeView: View {
     // MARK: - Rows
 
     private var curtainRow: some View {
-        TimelineView(.periodic(from: .now, by: 30)) { _ in
-            let row = model.curtainRow(at: clockNow)
-            LabeledContent {
-                // 上次的值和现在的值同一个 .secondary（不用 opacity 调淡：浅色下对比度 <3:1），靠「上次：」两个字区分
-                Text(row.text)
-                    .foregroundStyle(.secondary)
-                    .contentTransition(.opacity)
-            } label: {
-                Label {
-                    HStack(spacing: 6) {
-                        Text("幕布")
-                        if model.demoMode {
-                            demoTagsmall
-                        }
+        // 不随时间变（「上次：已盖上」不带时间）：不用 TimelineView，状态变了由 model 触发重画
+        let row = model.curtainRow(at: clockNow)
+        return LabeledContent {
+            // 上次的值和现在的值同一个 .secondary（不用 opacity 调淡：浅色下对比度 <3:1），靠「上次：」两个字区分
+            Text(row.text)
+                .foregroundStyle(.secondary)
+                .contentTransition(.opacity)
+        } label: {
+            Label {
+                HStack(spacing: 6) {
+                    Text("幕布")
+                    if model.demoMode {
+                        demoTagsmall
                     }
-                } icon: {
-                    // 状态点：只有电脑真的报来了（现在的值）才亮；上次的值不亮
-                    Image(systemName: row.isLastKnown
-                          ? (model.lastKnown?.phase == .closed ? "curtains.closed" : "curtains.open")
-                          : curtainSymbol)
-                        .foregroundStyle(row.isLit ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
-                        .id(row.isLit)
                 }
+            } icon: {
+                // 状态点：只有电脑真的报来了（现在的值）才亮；上次的值不亮
+                Image(systemName: row.isLastKnown
+                      ? (model.lastKnown?.phase == .closed ? "curtains.closed" : "curtains.open")
+                      : curtainSymbol)
+                    .foregroundStyle(row.isLit ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+                    .id(row.isLit)
             }
-            // 连上后「上次」换成现在的值：0.2 秒交叉淡入淡出，不弹 toast / alert
-            .animation(.easeInOut(duration: LastKnownPresentation.liveCrossFadeDuration), value: row)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("幕布")
-            .accessibilityValue(row.voice)
         }
+        // 连上后「上次」换成现在的值：0.2 秒交叉淡入淡出，不弹 toast / alert
+        .animation(.easeInOut(duration: LastKnownPresentation.liveCrossFadeDuration), value: row)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("幕布")
+        .accessibilityValue(row.voice)
     }
 
     /// 分段用的「现在」：读一下 foregroundCount，回前台时立刻重算
@@ -181,8 +180,18 @@ struct HomeView: View {
         return Date()
     }
 
+    /// 没连上的分段、「上次连上：…」、「现在再试一次」：只有没连上（不是蓝牙关了）时才每 5 秒重算
+    private var unlinkedSchedule: RefreshSchedule {
+        .unlinked(model.unlinkedMacState)
+    }
+
+    /// 保持唤醒：只有点得动、倒计时还在走时才重算
+    private var keepAwakeSchedule: RefreshSchedule {
+        .keepAwake(model.canSetKeepAwake ? model.keepAwake : nil, now: Date())
+    }
+
     private var macRow: some View {
-        TimelineView(.periodic(from: .now, by: 5)) { _ in
+        TimelineView(unlinkedSchedule) { _ in
             let row = model.macRow(at: clockNow)
             LabeledContent {
                 // 一件事只说一次：没连上时下面一行已经说「正在重新连上…」，这一行不再放转圈（Ato / Colo）
@@ -211,7 +220,7 @@ struct HomeView: View {
 
     /// 保持唤醒（ux-audit A4 / copy §16.3）：整行是一个 Menu，值是电脑报来的状态；不要面容
     private var keepAwakeRow: some View {
-        TimelineView(.periodic(from: .now, by: 15)) { _ in
+        TimelineView(keepAwakeSchedule) { _ in
             let now = clockNow
             let isOn = model.keepAwakeIsOn(at: now)
             Menu {
@@ -399,7 +408,7 @@ struct HomeView: View {
     private var genericFooter: some View {
         if model.unlinkedMacState != nil {
             // 配过对、没连上：按经过时间分段（design v2.10 A），字直接换、不震动、不播报
-            TimelineView(.periodic(from: .now, by: 5)) { _ in
+            TimelineView(unlinkedSchedule) { _ in
                 if let state = model.unlinkedMacState(at: clockNow) {
                     VStack(alignment: .leading, spacing: 8) {
                         Text(state.footer)

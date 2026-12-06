@@ -23,7 +23,8 @@
 //
 // 撤下幕布：幕布盖着时 Mac 每 2 秒往收件箱写一条签名的问询（Poll + nonce；写入会把后台的 App 叫醒），
 // 这里当场看 UIApplication.isProtectedDataAvailable，回一条签名的 Presence（解锁着 / 锁着 / 「走近撤下」关着），
-// 不记时间、不靠解锁通知。「现在撤下」等下一条问询，用它的 nonce 回 LiftNow（代替那一次的 Presence）。
+// 不记时间、不靠解锁通知。「现在撤下」先发签名的 lift-poll 请 Mac 马上问一次（认得它的电脑收到就问；老电脑签收后不理，
+// 照旧等它 2 秒一次的问询），用下一条问询的 nonce 回 LiftNow（代替那一次的 Presence）。
 // 撤不撤由 Mac 判断（签名、计数、nonce、先锁过、距离），手机只如实回答。
 //
 // 保持唤醒（protocol-v3）：awake:off|1h|2h|5h|always 和盖上幕布一样是签名命令（不要面容）；电脑签收后再发一条签名的
@@ -204,6 +205,8 @@ final class BLECurtainLink: NSObject, CurtainLink {
     private static let liftLog = Logger(subsystem: "LockCurtainRemote", category: "lift")
     /// 「现在撤下」最多等多久（Mac 每 2 秒问一次）
     private static let liftTimeoutSeconds: Double = 5
+    /// 「现在撤下」先发的签名命令：请电脑马上问一次（不认得它的电脑签收后不理）。改这里要同步改电脑那边
+    static let liftPollCommand = "lift-poll"
 
     // 走网络
     private let net = PhoneNetClient(queue: .main)
@@ -355,14 +358,14 @@ final class BLECurtainLink: NSObject, CurtainLink {
         return await sendCommand(choice.command, ackSeconds: 5) == .ok
     }
 
-    /// 「现在撤下」（调用方已经过了面容 / 密码）：等 Mac 的下一条问询，用它的 nonce 发签名的 LiftNow，
-    /// 等 Mac 签名的结果。老版本的 Mac 不问询，就是超时。
+    /// 「现在撤下」（调用方已经过了面容 / 密码）：先发签名的 lift-poll 请 Mac 马上问一次，再等 Mac 的下一条问询，
+    /// 用它的 nonce 发签名的 LiftNow，等 Mac 签名的结果。老版本的 Mac 不问询，就是超时。
     /// 不看「走近撤下」开关：开关只管「走近自己撤」，按「现在撤下」照样撤（电脑那边 LiftGate.liftNow 也不看开关）
     func liftNow() async -> LiftOutcome {
         // 只有蓝牙（mac != nil && ready）；走网络时 activePath == .network，这里照样 .unavailable
         guard mac != nil, ready, isPaired, activePath == .bluetooth, snapshot.phase == .closed else { return .unavailable }
         finishLift(.unavailable)
-        Self.liftLog.info("lift-now requested; waiting for the next poll")
+        Self.liftLog.info("lift-now requested; asking for a poll now")
         return await withCheckedContinuation { cont in
             pendingLift = (nil, cont)
             liftTimeout?.cancel()
@@ -372,7 +375,20 @@ final class BLECurtainLink: NSObject, CurtainLink {
                 Self.liftLog.info("lift-now timed out")
                 self?.finishLift(.timedOut)
             }
+            requestPollNow()
         }
+    }
+
+    /// 签名的 lift-poll，不等收据：新电脑收到就读 RSSI、马上发一条 Poll（不用等它 2 秒一次的那条）；
+    /// 老电脑 / Windows 签收后当不认识的命令不理，照旧 2 秒后问。计数和 LiftNow 共用一个递增，
+    /// 它先进发送队列，LiftNow 一定在它后面，不会被当成重放。
+    private func requestPollNow() {
+        guard let reserved = PhoneKeychain.reserveNextCounter(),
+              let data = PairingCrypto.sealCommand(Self.liftPollCommand, phoneID: PhoneKeychain.phoneID(),
+                                                   counter: reserved.counter,
+                                                   key: SymmetricKeyBox(reserved.record.key).key) else { return }
+        Self.liftLog.info("lift-poll sent, counter \(reserved.counter)")
+        send(data)
     }
 
     // MARK: - 配对
