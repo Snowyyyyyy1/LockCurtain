@@ -57,11 +57,16 @@ final class OverlayController {
     private let power = PowerGuard()
     private let screenCoalescer = ScreenChangeCoalescer()
     private var locking = false
+    /// 锁屏状态靠 com.apple.screenIsLocked / screenIsUnlocked 通知；这个低频轮询只兜底通知丢了的情况
     private var pollTimer: Timer?
     private var lastState = false
+    private static let lockPollInterval: TimeInterval = 10
 
     // 退出路径：只认真人输入
     private let inputFilter = CurtainInputFilter()
+    /// 合成输入每个来源进程上次写日志的时间（systemUptime）：鼠标移动每秒上百次，逐条写会刷屏
+    private var syntheticLoggedAt: [pid_t: TimeInterval] = [:]
+    private static let syntheticLogInterval: TimeInterval = 30
     private var watchdog: Task<Void, Never>?
 
     /// stealth：对任何抓屏工具隐形（sharingType = .none，见 buildWindow）
@@ -146,12 +151,15 @@ final class OverlayController {
         nc.addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 NSLog("screenIsLocked")
+                self?.lastState = true      // 轮询不再重复触发
                 self?.onLocked()
             }
         }
         nc.addObserver(forName: .init("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 NSLog("screenIsUnlocked")
+                // 不同步的话，最多 10 秒后轮询会再撤一次，把用户刚盖上的离开模式撤掉
+                self?.lastState = false
                 self?.onUnlocked()
             }
         }
@@ -161,7 +169,7 @@ final class OverlayController {
                 self?.lockUIShown = true
             }
         }
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+        pollTimer = Timer.scheduledTimer(withTimeInterval: Self.lockPollInterval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.poll() }
         }
         lastState = sessionLocked()
@@ -329,9 +337,9 @@ final class OverlayController {
             onPhysical: { [weak self] in
                 Task { @MainActor in self?.handlePhysicalInput() }
             },
-            onSynthetic: { srcPID, reason in
-                // agent / cua-driver 的合成输入：放行，不关遮罩
-                NSLog("合成输入 from pid=%d (%@) -> 放行", srcPID, reason)
+            onSynthetic: { [weak self] srcPID, reason in
+                // agent / cua-driver 的合成输入：放行，不关遮罩。tap 挂在主线程的 run loop 上
+                MainActor.assumeIsolated { self?.logSynthetic(srcPID, reason) }
             }
         )
 
@@ -340,6 +348,13 @@ final class OverlayController {
         }
 
         publishWindowIDs()
+    }
+
+    private func logSynthetic(_ pid: pid_t, _ reason: String) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let last = syntheticLoggedAt[pid], now - last < Self.syntheticLogInterval { return }
+        syntheticLoggedAt[pid] = now
+        NSLog("合成输入 from pid=%d (%@) -> 放行（同一进程 %.0f 秒内不再记）", pid, reason, Self.syntheticLogInterval)
     }
 
     /// 发布遮罩 windowID，供外部抓屏工具排除；重建窗口后要重新发布
@@ -351,6 +366,7 @@ final class OverlayController {
 
     private func removeExitMonitors() {
         inputFilter.stop()
+        syntheticLoggedAt.removeAll()
         CurtainInfoFile.clear()
     }
 

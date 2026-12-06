@@ -8,13 +8,14 @@
 //
 // 只在「配对窗口开着」或「已经配过手机」时扫描 / 连接。配过的手机记住它的外设标识，
 // 断了用 central.connect()（挂起式连接，不超时）等它回来，同时继续扫描兜底（手机的蓝牙地址会轮换）。
-// 连上之后每 2 秒读一次 RSSI 写进日志 —— 这是实验的证据：配对稳不稳、手机锁屏放兜里 5 分钟断不断、
-// 走远时 RSSI 怎么掉。还不按距离自动盖。
+// 幕布盖着、手机连着时每 2 秒读一次 RSSI（撤下要看距离）并写进日志；幕布打开时不读，蓝牙不白忙。
+// 还不按距离自动盖。
 //
 // 手机撤下幕布：幕布盖着、手机连着时，每 2 秒往手机收件箱写一条签名的问询（Poll，带新的随机 nonce；
 // 写入会把后台的 App 叫醒），手机回签名的 Presence（此刻解锁着 / 锁着 / 关着）。签名和计数由
 // PairingAuthority 验，撤不撤由 LiftGate 判（新鲜、边沿、近），撤就调 onLift（只撤 LockCurtain 的遮罩，
 // 不碰系统锁屏），再回手机一条签名的 LiftResult。「现在撤下」是手机用下一次问询的 nonce 回的 LiftNow。
+// 手机可以先发签名命令 lift-poll（只走蓝牙）：幕布盖着时马上读一次 RSSI、发一条问询，不用等下一个 2 秒。
 //
 // 重连（见 ReconnectPolicy.swift 的不变式：配过对 + 蓝牙开着 + 没连上 ⇒ 一直在试，间隔翻倍、最多 5 分钟）：
 //   * 早断（连上了却在订阅上发件箱之前就断）：没配过手机（只开着配对窗口）时连续 5 次就硬停，
@@ -414,6 +415,14 @@ final class PhonePairing: NSObject, ObservableObject {
                 send(message, to: peer)
             }
         }
+        // 盖上时马上读一次、问一次（排在状态消息后面），再按 2 秒一轮；打开时停表
+        if closed {
+            for peer in peers.values where peer.peripheral.state == .connected {
+                peer.peripheral.readRSSI()
+                poll(peer, behindPendingWrites: true)
+            }
+        }
+        updateRSSITimer()
     }
 
     /// 保持唤醒变了（不管谁改的）：告诉已连上、认过身份的手机
@@ -681,9 +690,10 @@ final class PhonePairing: NSObject, ObservableObject {
         central?.cancelPeripheralConnection(peer.peripheral)
     }
 
+    /// 只在幕布盖着、有手机连着时转：RSSI 和问询都只为撤下服务
     private func updateRSSITimer() {
-        let anyConnected = peers.values.contains { $0.peripheral.state == .connected }
-        if anyConnected, rssiTimer == nil {
+        let needed = curtainClosed && peers.values.contains { $0.peripheral.state == .connected }
+        if needed, rssiTimer == nil {
             rssiTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
                 guard let self else { return }
                 for peer in self.peers.values where peer.peripheral.state == .connected {
@@ -691,7 +701,7 @@ final class PhonePairing: NSObject, ObservableObject {
                     self.poll(peer)
                 }
             }
-        } else if !anyConnected {
+        } else if !needed {
             rssiTimer?.invalidate()
             rssiTimer = nil
         }
@@ -863,11 +873,12 @@ final class PhonePairing: NSObject, ObservableObject {
         return gate
     }
 
-    /// 幕布盖着、手机认过身份：发一条签名的问询（新 nonce）
-    private func poll(_ peer: Peer) {
+    /// 幕布盖着、手机认过身份：发一条签名的问询（新 nonce）。
+    /// behindPendingWrites：刚排进去的状态消息 / 收据后面照样排这一条（盖上、lift-poll 时用）
+    private func poll(_ peer: Peer, behindPendingWrites: Bool = false) {
         guard curtainClosed, let id = peer.phoneID, peer.subscribed, peer.inbox != nil else { return }
-        // 上一条还没写完（手机没回执）就不再堆
-        guard peer.writeQueue.isEmpty, !peer.writing else {
+        // 定时问询：上一条还没写完（手机没回执）就不再堆
+        guard behindPendingWrites || (peer.writeQueue.isEmpty && !peer.writing) else {
             if logThrottle.shouldLog("poll.\(id)", value: "skipped", at: Date(), every: Self.repeatLogEvery) {
                 Self.log("lift: poll skipped for \(id.uuidString): previous write still pending")
             }
@@ -969,6 +980,12 @@ final class PhonePairing: NSObject, ObservableObject {
             return
         }
         switch lower {
+        case "lift-poll":
+            // 手机要撤下：马上要一个新 nonce，不等下一个 2 秒。收据已经排在前面
+            guard curtainClosed else { return }
+            Self.log("lift: lift-poll from \(phoneID.uuidString)")
+            peer.peripheral.readRSSI()
+            poll(peer, behindPendingWrites: true)
         case "ping":
             // 握手确认 / 重连时表明身份：把现在的幕布状态、保持唤醒状态告诉它
             if let state = authority.stateMessage(closed: curtainClosed, for: phoneID) { send(state, to: peer) }

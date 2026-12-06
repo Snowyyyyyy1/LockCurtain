@@ -62,15 +62,22 @@ struct RuleFacts {
 }
 
 extension CurtainRule {
-    func matches(_ f: RuleFacts, calendar: Calendar = .current) -> Bool {
+    /// 只看不费事的条件（空闲、时间段、电源）。不满足时 matches 一定是 false，
+    /// 所以不用为这条规则遍历进程、读电源断言
+    func matchesCheap(_ f: RuleFacts, calendar: Calendar = .current) -> Bool {
         guard enabled, hasConditions else { return false }
         if let m = idleMinutes, f.idleSeconds < Double(m * 60) { return false }
+        if let w = timeWindow, !w.contains(f.now, calendar: calendar) { return false }
+        if requireACPower, !f.onACPower { return false }
+        return true
+    }
+
+    func matches(_ f: RuleFacts, calendar: Calendar = .current) -> Bool {
+        guard matchesCheap(f, calendar: calendar) else { return false }
         if let p = processes, !p.contains(where: { f.running.contains($0) }) { return false }
         if let b = sleepBlockers, b.isEmpty ? f.sleepBlockers.isEmpty : !b.contains(where: f.sleepBlockers.contains) {
             return false
         }
-        if let w = timeWindow, !w.contains(f.now, calendar: calendar) { return false }
-        if requireACPower, !f.onACPower { return false }
         return true
     }
 }

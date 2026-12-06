@@ -32,12 +32,16 @@ final class RuleStore: ObservableObject {
 }
 
 enum SystemFacts {
-    /// 进程列表要遍历全部 pid、阻止睡眠要读全部电源断言，只在有规则用到时才收集
+    /// 进程列表要遍历全部 pid、阻止睡眠要读全部电源断言：先采空闲、时间、电源，
+    /// 只有过了这几关、又用到它们的规则才收集。没过关的规则无论如何不命中，边沿结果不变
     @MainActor
-    static func collect(processes: Bool, sleepBlockers: Bool) -> RuleFacts {
-        RuleFacts(idleSeconds: idleSeconds(), running: processes ? running() : [],
-                  sleepBlockers: sleepBlockers ? SleepBlockers.snapshot().identities : [],
-                  now: Date(), onACPower: onACPower())
+    static func collect(for rules: [CurtainRule]) -> RuleFacts {
+        var facts = RuleFacts(idleSeconds: idleSeconds(), running: [], sleepBlockers: [],
+                              now: Date(), onACPower: onACPower())
+        let live = rules.filter { $0.matchesCheap(facts) }
+        if live.contains(where: { $0.processes != nil }) { facts.running = running() }
+        if live.contains(where: { $0.sleepBlockers != nil }) { facts.sleepBlockers = SleepBlockers.snapshot().identities }
+        return facts
     }
 
     /// 距上一次键盘/鼠标输入的秒数（kCGAnyInputEventType）
@@ -83,8 +87,7 @@ final class RuleEngine {
 
     private func tick() {
         guard store.rules.contains(where: \.enabled) else { trigger = RuleTrigger(); return }
-        let facts = SystemFacts.collect(processes: store.rules.contains { $0.processes != nil },
-                                        sleepBlockers: store.rules.contains { $0.sleepBlockers != nil })
+        let facts = SystemFacts.collect(for: store.rules)
         let fired = trigger.step(store.rules, facts, frozen: sessionLocked())
         if let r = fired.first {
             NSLog("rule fired: %@", r.name)

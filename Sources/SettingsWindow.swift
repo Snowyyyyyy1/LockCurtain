@@ -29,7 +29,7 @@ final class SettingsNavigation: ObservableObject {
 }
 
 @MainActor
-final class SettingsWindowController {
+final class SettingsWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
     private let store: RuleStore
     private let actions: AppActions
@@ -59,18 +59,35 @@ final class SettingsWindowController {
             w.toolbarStyle = .unified
             w.isReleasedWhenClosed = false
             w.contentMinSize = NSSize(width: 680, height: 440)
-            let host = NSHostingController(rootView: SettingsView(store: store, actions: actions, pairing: pairing,
-                                                                  keepAwake: keepAwake, nav: nav))
-            // 默认会按每页内容的理想尺寸缩放窗口，切换页面时窗口跟着跳；只取最小尺寸，大小交给用户
-            host.sizingOptions = [.minSize]
-            w.contentViewController = host
+            w.contentViewController = makeContent()
             w.setContentSize(NSSize(width: 760, height: 520))
             w.center()
             w.setFrameAutosaveName("LockCurtainSettings")
+            w.delegate = self
             window = w
+        } else if let w = window, w.contentViewController == nil {
+            // 换内容会把窗口缩到新视图的尺寸，先记下用户的窗口大小和位置
+            let frame = w.frame
+            w.contentViewController = makeContent()
+            w.setFrame(frame, display: false)
         }
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
+    }
+
+    private func makeContent() -> NSViewController {
+        let host = NSHostingController(rootView: SettingsView(store: store, actions: actions, pairing: pairing,
+                                                              keepAwake: keepAwake, nav: nav))
+        // 默认会按每页内容的理想尺寸缩放窗口，切换页面时窗口跟着跳；只取最小尺寸，大小交给用户
+        host.sizingOptions = [.minSize]
+        return host
+    }
+
+    /// 关掉的窗口不留视图：选中的图案每秒画 30 帧、权限页每秒查一次权限，窗口关了也不会停
+    func windowWillClose(_ notification: Notification) {
+        guard let w = window else { return }
+        w.saveFrame(usingName: "LockCurtainSettings")
+        w.contentViewController = nil
     }
 
     /// 切换 Dock 图标会让 App 失去激活，设置窗口沉到后面；切完重新提到前面

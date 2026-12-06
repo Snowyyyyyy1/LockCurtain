@@ -91,5 +91,16 @@ _ = v.step([app], facts(running: ["claude"]), calendar: cal)           // 已触
 check(v.step([app], facts(running: ["claude"]), frozen: true, calendar: cal).isEmpty, "锁屏中 -> 不触发")
 check(v.step([app], facts(running: ["claude"]), calendar: cal).isEmpty, "解锁后条件仍成立 -> 不触发（不绕死循环）")
 
+print("== 便宜条件先判 ==")
+var night2 = CurtainRule(name: "夜里 + claude")
+night2.processes = ["claude"]
+night2.timeWindow = night
+let daytime = facts(running: ["claude"], now: at(25, 12))
+check(!night2.matchesCheap(daytime, calendar: cal), "时间段外 -> 便宜条件就不满足")
+check(!night2.matches(daytime, calendar: cal), "便宜条件不满足 -> 进程在跑也不命中，不用采进程")
+let nightFacts = facts(running: ["claude"], now: at(25, 23, 30))
+check(night2.matchesCheap(nightFacts, calendar: cal) && night2.matches(nightFacts, calendar: cal), "时间段内 + 进程在跑 -> 命中")
+check(!night2.matches(facts(running: [], now: at(25, 23, 30)), calendar: cal), "时间段内、没采到进程 -> 不命中")
+
 if failures == 0 { print("全部通过") } else { print(String(failures) + " 项失败") }
 exit(failures == 0 ? 0 : 1)

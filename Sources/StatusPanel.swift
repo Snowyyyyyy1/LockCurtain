@@ -2,7 +2,7 @@
 //
 // 右键是菜单（撤下幕布、保持唤醒、配对 / 撤销配对、退出 LockCurtain 都在那里，见 AppDelegate.buildStatusMenu）。
 // 「手机」那一行（A2）：已连上 / 没连上；没配对时右边是「配对手机」按钮，按钮行里不再有配对。整行点开 设置 › 手机。
-// 阻止睡眠的列表放在 TimelineView 里每 2 秒重读一次；面板关掉后视图不再渲染，也就不再读。
+// 阻止睡眠的列表放在 TimelineView 里每 2 秒重读一次；面板关掉时拆掉整个视图，TimelineView 随之停掉。
 // 保持唤醒的剩余时间跟着同一个 TimelineView 刷新。
 // 过去 24 小时要跑 pmset（3～4 秒），每次打开面板时在后台读，5 分钟内不重读
 
@@ -18,31 +18,42 @@ struct StatusPanelActions {
 }
 
 @MainActor
-final class StatusPanelController {
+final class StatusPanelController: NSObject, NSPopoverDelegate {
     private let popover = NSPopover()
     private let ledger = SleepLedgerStore()
+    private let makeContent: () -> NSViewController
 
     init(actions: StatusPanelActions, keepAwake: KeepAwake, pairing: PhonePairing) {
-        popover.behavior = .transient
         // 先收起面板再执行：进离开模式、预览会马上盖住屏幕
         let close = { [popover] in popover.performClose(nil) }
-        let host = NSHostingController(rootView: StatusPanelView(
-            enterAway: { close(); actions.enterAway() },
-            preview: { close(); actions.preview() },
-            openPairing: { close(); actions.openPairing() },
-            openPhonePage: { close(); actions.openPhonePage() },
-            openSettings: { close(); actions.openSettings() },
-            ledger: ledger, keepAwake: keepAwake, pairing: pairing))
-        host.sizingOptions = [.preferredContentSize]
-        popover.contentViewController = host
+        makeContent = { [ledger] in
+            let host = NSHostingController(rootView: StatusPanelView(
+                enterAway: { close(); actions.enterAway() },
+                preview: { close(); actions.preview() },
+                openPairing: { close(); actions.openPairing() },
+                openPhonePage: { close(); actions.openPhonePage() },
+                openSettings: { close(); actions.openSettings() },
+                ledger: ledger, keepAwake: keepAwake, pairing: pairing))
+            host.sizingOptions = [.preferredContentSize]
+            return host
+        }
+        super.init()
+        popover.behavior = .transient
+        popover.delegate = self
     }
 
     func toggle(from button: NSStatusBarButton) {
         if popover.isShown { popover.performClose(nil); return }
         ledger.refreshIfStale()
+        if popover.contentViewController == nil { popover.contentViewController = makeContent() }
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         // 系统开着键盘导航时，第一个按钮会带蓝色焦点环；打开时不聚焦，Tab 照样能进
         popover.contentViewController?.view.window?.makeFirstResponder(nil)
+    }
+
+    /// 关掉的面板不留视图：NSPopover 会一直持有内容，TimelineView 就会每 2 秒读一次阻止睡眠的列表
+    func popoverDidClose(_ notification: Notification) {
+        popover.contentViewController = nil
     }
 }
 
