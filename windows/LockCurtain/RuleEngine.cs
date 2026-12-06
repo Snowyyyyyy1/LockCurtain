@@ -110,9 +110,12 @@ internal sealed class RuleEngine
         checking = true;
         try
         {
-            // 后台线程读的是副本：设置窗口会在 UI 线程上原地改规则
+            // 后台线程读的是副本：设置窗口会在 UI 线程上原地改规则；若采集期间规则变了，丢弃本次结果，
+            // 避免用旧快照跳过的字段给新规则记成「不满足」，导致下一拍误出上升沿
+            var before = RuleJson.Write(store.Rules);
             var snapshot = enabled.Select(r => r.Clone()).ToList();
             var facts = await Task.Run(() => SystemFacts.Collect(snapshot));
+            if (RuleJson.Write(store.Rules) != before) return;
             var fired = trigger.Step(store.Rules, facts, frozen: Session.IsLocked());
             if (fired.Count == 0) return;
             Log.Write($"rule fired: {fired[0].Name}");

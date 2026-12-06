@@ -104,8 +104,10 @@ final class CurtainBackgroundCache: @unchecked Sendable {
     private let lock = NSLock()
     private var rendered: [RenderKey: CGImage] = [:]
     private var prepared: [CGDirectDisplayID: Prepared] = [:]
-    /// retain 定下的当前背景；nil = 还没定。别的背景画完不存（换背景时还在画的那张）
+    /// retain 定下的当前背景与当前屏幕集合；nil = 还没定。过时的后台渲染画完不再写回缓存
     private var current: CurtainBackground?
+    private var allowedRenderKeys: Set<RenderKey>?
+    private var allowedDisplayIDs: Set<CGDirectDisplayID>?
 
     /// 只查不画（主线程建窗时用）。程序画的图查尺寸，壁纸类查这块屏最后处理好的
     func immediate(_ background: CurtainBackground, for screen: Screen) -> CGImage? {
@@ -122,7 +124,12 @@ final class CurtainBackgroundCache: @unchecked Sendable {
         let key = RenderKey(background, screen.size, screen.scale)
         if let hit = lock.withLock({ rendered[key] }) { return hit }
         guard let img = background.render(size: screen.size, scale: screen.scale) else { return nil }
-        lock.withLock { if current == nil || current == background { rendered[key] = img } }
+        lock.withLock {
+            if (current == nil || current == background)
+                && (allowedRenderKeys == nil || allowedRenderKeys!.contains(key)) {
+                rendered[key] = img
+            }
+        }
         return img
     }
 
@@ -131,7 +138,8 @@ final class CurtainBackgroundCache: @unchecked Sendable {
         if let p = lock.withLock({ prepared[displayID] }), p.background == background, p.source === source { return p.image }
         let img = background.prepare(source)
         lock.withLock {
-            if current == nil || current == background {
+            if (current == nil || current == background)
+                && (allowedDisplayIDs == nil || allowedDisplayIDs!.contains(displayID)) {
                 prepared[displayID] = Prepared(background: background, source: source, image: img)
             }
         }
@@ -144,6 +152,8 @@ final class CurtainBackgroundCache: @unchecked Sendable {
         let ids = Set(screens.map(\.displayID))
         lock.withLock {
             current = background
+            allowedRenderKeys = keys
+            allowedDisplayIDs = ids
             rendered = rendered.filter { keys.contains($0.key) }
             prepared = prepared.filter { ids.contains($0.key) && $0.value.background == background }
         }

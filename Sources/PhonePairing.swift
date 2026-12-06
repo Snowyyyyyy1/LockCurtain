@@ -234,6 +234,9 @@ final class PhonePairing: NSObject, ObservableObject {
         var pendingSince: Date?
         /// 卡住的挂起连接取消后马上重挂：被取消的那次如果再报一次断开 / 连不上，不理它（连上或用掉一次就清）
         var ignoreStaleDisconnect = false
+        /// 收到 lift-poll 但新鲜 RSSI 样本还不够 3 个：快采够了再发 Poll，免得刚盖上就误报太远
+        var pendingManualPoll = false
+        var manualPollDeadline: DispatchWorkItem?
         init(_ peripheral: CBPeripheral) { self.peripheral = peripheral }
     }
     private var peers: [UUID: Peer] = [:] { didSet { refreshPhones() } }
@@ -415,11 +418,17 @@ final class PhonePairing: NSObject, ObservableObject {
                 send(message, to: peer)
             }
         }
-        // 盖上时马上读一次、问一次（排在状态消息后面），再按 2 秒一轮；打开时停表
+        // 盖上时马上读一次、问一次（排在状态消息后面），再按 2 秒一轮；打开时停表并清掉未完成的手动问询
         if closed {
             for peer in peers.values where peer.peripheral.state == .connected {
                 peer.peripheral.readRSSI()
                 poll(peer, behindPendingWrites: true)
+            }
+        } else {
+            for peer in peers.values {
+                peer.pendingManualPoll = false
+                peer.manualPollDeadline?.cancel()
+                peer.manualPollDeadline = nil
             }
         }
         updateRSSITimer()
@@ -981,11 +990,26 @@ final class PhonePairing: NSObject, ObservableObject {
         }
         switch lower {
         case "lift-poll":
-            // 手机要撤下：马上要一个新 nonce，不等下一个 2 秒。收据已经排在前面
+            // 手机要撤下：马上要一个新 nonce，不等下一个 2 秒。收据已经排在前面。
+            // 若刚盖上、新鲜 RSSI 样本还不够 3 个，先快采凑齐再发 Poll，避免手机立刻回 LiftNow 误判太远
             guard curtainClosed else { return }
             Self.log("lift: lift-poll from \(phoneID.uuidString)")
-            peer.peripheral.readRSSI()
-            poll(peer, behindPendingWrites: true)
+            if gate(for: phoneID).rssiMedian(at: Date()).median != nil {
+                peer.peripheral.readRSSI()
+                poll(peer, behindPendingWrites: true)
+            } else {
+                peer.pendingManualPoll = true
+                peer.manualPollDeadline?.cancel()
+                let fallback = DispatchWorkItem { [weak self, weak peer] in
+                    guard let self, let peer, peer.pendingManualPoll else { return }
+                    peer.pendingManualPoll = false
+                    peer.manualPollDeadline = nil
+                    self.poll(peer, behindPendingWrites: true)
+                }
+                peer.manualPollDeadline = fallback
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: fallback)
+                peer.peripheral.readRSSI()
+            }
         case "ping":
             // 握手确认 / 重连时表明身份：把现在的幕布状态、保持唤醒状态告诉它
             if let state = authority.stateMessage(closed: curtainClosed, for: phoneID) { send(state, to: peer) }
@@ -1390,10 +1414,25 @@ extension PhonePairing: CBPeripheralDelegate {
             if logThrottle.shouldLog("rssi.\(rid)", value: "ok", at: Date(), every: Self.repeatLogEvery) {
                 Self.log("rssi \(rid) \(RSSI) (logged at most once a minute)")
             }
-            if let id = peers[peripheral.identifier]?.phoneID {
+            if let peer = peers[peripheral.identifier], let id = peer.phoneID {
+                let now = Date()
                 var gate = gate(for: id)
-                gate.recordRSSI(RSSI.intValue, at: Date())
+                gate.recordRSSI(RSSI.intValue, at: now)
                 gates[id] = gate
+                if peer.pendingManualPoll {
+                    if gate.rssiMedian(at: now).median != nil {
+                        peer.pendingManualPoll = false
+                        peer.manualPollDeadline?.cancel()
+                        peer.manualPollDeadline = nil
+                        poll(peer, behindPendingWrites: true)
+                    } else if curtainClosed, peripheral.state == .connected {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self, weak peer] in
+                            guard let self, let peer, peer.pendingManualPoll, self.curtainClosed,
+                                  peer.peripheral.state == .connected else { return }
+                            peer.peripheral.readRSSI()
+                        }
+                    }
+                }
             }
         }
     }

@@ -233,13 +233,18 @@ final class OverlayController {
         let bg = Prefs.curtainBackground
         let list = screens.map(CurtainBackgroundCache.Screen.init)
 
-        // 1) 立刻建窗、上屏。背景只查缓存（预热过就有），没有就先黑底，绝不阻塞主线程。
+        // 1) 立刻建窗、上屏。窗体本身第 0 帧即不透明（绝不露出未锁桌面），
+        //    fadeIn 时只淡入中间图案和文字，避免 150ms 内透出下层桌面。
         var missing: [CurtainBackgroundCache.Screen] = []
+        var foregrounds: [NSView] = []
         for (screen, info) in zip(screens, list) {
-            let (win, layer) = buildWindow(for: screen)
+            let (win, layer, fg) = buildWindow(for: screen)
             layer.contents = CurtainBackgroundCache.shared.immediate(bg, for: info)
             if layer.contents == nil { missing.append(info) }
-            if fadeIn { win.alphaValue = 0 }
+            if fadeIn {
+                for v in fg { v.alphaValue = 0 }
+                foregrounds.append(contentsOf: fg)
+            }
             win.orderFrontRegardless()
             windows.append(win)
             wallpaperLayers[screen.displayID] = layer
@@ -253,11 +258,10 @@ final class OverlayController {
             rebuildWindows()
             return
         }
-        if fadeIn {
-            let built = windows
+        if fadeIn, !foregrounds.isEmpty {
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = Self.fadeInDuration
-                for w in built { w.animator().alphaValue = Self.curtainAlpha }
+                for v in foregrounds { v.animator().alphaValue = 1 }
             }
         }
         screenCoalescer.seed(Self.currentLayout())
@@ -684,7 +688,7 @@ final class OverlayController {
     private static let lockingText = "正在锁屏…"
     private static let subtitleID = NSUserInterfaceItemIdentifier("curtainSubtitle")
 
-    private func buildWindow(for screen: NSScreen) -> (NSWindow, CALayer) {
+    private func buildWindow(for screen: NSScreen) -> (NSWindow, CALayer, [NSView]) {
         let w = OverlayWindow(contentRect: screen.frame, styleMask: [], backing: .buffered, defer: false)
         w.animationBehavior = .none
         w.backgroundColor = .black
@@ -745,7 +749,7 @@ final class OverlayController {
             text.topAnchor.constraint(equalTo: content.centerYAnchor, constant: 10),
         ])
         w.contentView = content
-        return (w, wallpaperLayer)
+        return (w, wallpaperLayer, [artView, text])
     }
 
     private func buildWallpaperView(for screen: NSScreen) -> (NSView, CALayer) {

@@ -207,6 +207,8 @@ internal sealed class PhoneLink
         public int WriteErrors;
         /// 去连的是记得的地址（ConnectKnown）：扫到我们的广播时可以打断它
         public bool ViaKnown;
+        /// 上一次记进 LiftGate 的广播包时间，防止同一批旧广播被重复算成多个 RSSI 样本
+        public DateTime LastSampledAdvertAt;
         public string Name => FormatAddress(Address);
         public int MaxChunk => Link?.MaxChunk ?? 20;
     }
@@ -1362,17 +1364,20 @@ internal sealed class PhoneLink
         }
     }
 
-    /// 这台手机过去 2.5 秒的广播包 RSSI 平均值算一次样本（见文件头「RSSI」）
+    /// 这台手机过去 2.5 秒内新收到的广播包 RSSI 平均值算一次样本（见文件头「RSSI」）；
+    /// 没有比上次采样更新的广播包时不重复记入，避免同一批缓存广播凑出 3 个样本
     void SampleRssi(Peer peer, DateTime now)
     {
-        var recent = adverts.TryGetValue(peer.Address, out var list)
-            ? list.Where(x => now - x.At <= RssiWindow).Select(x => x.Rssi).Where(v => v < 0).ToList() : [];
-        if (recent.Count == 0)
+        var fresh = adverts.TryGetValue(peer.Address, out var list)
+            ? list.Where(x => x.At > peer.LastSampledAdvertAt && now - x.At <= RssiWindow && x.Rssi < 0).ToList() : [];
+        if (fresh.Count == 0)
         {
             if (logThrottle.ShouldLog($"rssi.{peer.Address}", "failed", now, RepeatLogEvery))
-                PhoneLog.Write($"rssi {peer.Name} read failed: no advertisement in the last {RssiWindow.TotalSeconds:0.#}s");
+                PhoneLog.Write($"rssi {peer.Name} read failed: no new advertisement in the last {RssiWindow.TotalSeconds:0.#}s");
             return;
         }
+        peer.LastSampledAdvertAt = fresh.Max(x => x.At);
+        var recent = fresh.Select(x => x.Rssi).ToList();
         var value = (int)Math.Round(recent.Average());
         // 每 2 秒一个样本：每分钟最多写一行
         if (logThrottle.ShouldLog($"rssi.{peer.Address}", "ok", now, RepeatLogEvery))
