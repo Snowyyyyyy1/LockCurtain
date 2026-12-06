@@ -1,7 +1,7 @@
 // CurtainBackground.swift —— 遮罩的背景：当前壁纸、模糊壁纸、纯黑，或者程序画的几张图
 //
-// 程序画的图是静态的：每次显示遮罩时按屏幕的像素尺寸在后台线程画一张贴上去，不跑动画，
-// 遮罩挂几个小时也不多耗电。用 Core Graphics 画（能在后台线程跑），坐标是屏幕的点、y 向下；
+// 程序画的图是静态的：按屏幕的像素尺寸在后台线程画一张贴上去，不跑动画，
+// 遮罩挂几个小时也不多耗电。画好的图留在 CurtainBackgroundCache 里，启动和换背景时就预先画好。用 Core Graphics 画（能在后台线程跑），坐标是屏幕的点、y 向下；
 // 随机数用 MechEye.rand，同样尺寸的屏每次画出来都一样。
 // 精致度照着图案来：光从左上方来，有层次、有辉光，中间留暗，让图案和文案看得清。
 
@@ -62,6 +62,120 @@ enum CurtainBackground: String, CaseIterable, Identifiable {
         ctx.scaleBy(x: scale, y: -scale)
         draw(ctx, size, scale)
         return ctx.makeImage()
+    }
+}
+
+// MARK: - 缓存
+
+/// 画好的背景留在内存里，盖幕布时第 0 帧就能贴上，不先黑一下（星空在 5K 屏上要画近 1 秒）。
+///   程序画的图：按（背景, 像素宽, 像素高, scale）存；只留当前背景、当前这些屏的，换背景或拔屏时清掉。
+///   壁纸类：每块屏记最后一次处理的（背景, 原图, 结果）；原图换了（重新抓到的）才重新模糊。
+/// 一张 5K 的图约 59 MB，所以不留旧背景。线程安全：后台线程画，主线程查
+final class CurtainBackgroundCache: @unchecked Sendable {
+    static let shared = CurtainBackgroundCache()
+
+    /// 一块屏的尺寸，取自 NSScreen（只能在主线程读），之后可以跨线程传
+    struct Screen: Sendable {
+        let displayID: CGDirectDisplayID
+        let size: CGSize
+        let scale: CGFloat
+    }
+
+    private struct RenderKey: Hashable {
+        let background: CurtainBackground
+        let pixelWidth: Int
+        let pixelHeight: Int
+        let scaleBits: UInt64
+
+        init(_ background: CurtainBackground, _ size: CGSize, _ scale: CGFloat) {
+            self.background = background
+            pixelWidth = Int((size.width * scale).rounded())
+            pixelHeight = Int((size.height * scale).rounded())
+            scaleBits = Double(scale).bitPattern
+        }
+    }
+
+    private struct Prepared {
+        let background: CurtainBackground
+        let source: CGImage
+        let image: CGImage
+    }
+
+    private let lock = NSLock()
+    private var rendered: [RenderKey: CGImage] = [:]
+    private var prepared: [CGDirectDisplayID: Prepared] = [:]
+    /// retain 定下的当前背景；nil = 还没定。别的背景画完不存（换背景时还在画的那张）
+    private var current: CurtainBackground?
+
+    /// 只查不画（主线程建窗时用）。程序画的图查尺寸，壁纸类查这块屏最后处理好的
+    func immediate(_ background: CurtainBackground, for screen: Screen) -> CGImage? {
+        lock.withLock {
+            if background.usesWallpaper {
+                return prepared[screen.displayID].flatMap { $0.background == background ? $0.image : nil }
+            }
+            return rendered[RenderKey(background, screen.size, screen.scale)]
+        }
+    }
+
+    /// 程序画的图：缓存里有就直接给，没有就画一张存起来。会画很久，别在主线程调
+    func render(_ background: CurtainBackground, for screen: Screen) -> CGImage? {
+        let key = RenderKey(background, screen.size, screen.scale)
+        if let hit = lock.withLock({ rendered[key] }) { return hit }
+        guard let img = background.render(size: screen.size, scale: screen.scale) else { return nil }
+        lock.withLock { if current == nil || current == background { rendered[key] = img } }
+        return img
+    }
+
+    /// 壁纸类：同一张原图处理过就直接给，否则处理（模糊）后记下来。别在主线程调
+    func prepare(_ background: CurtainBackground, _ source: CGImage, for displayID: CGDirectDisplayID) -> CGImage {
+        if let p = lock.withLock({ prepared[displayID] }), p.background == background, p.source === source { return p.image }
+        let img = background.prepare(source)
+        lock.withLock {
+            if current == nil || current == background {
+                prepared[displayID] = Prepared(background: background, source: source, image: img)
+            }
+        }
+        return img
+    }
+
+    /// 只留这个背景、这些屏的：换了背景或拔掉的屏不再占内存
+    func retain(_ background: CurtainBackground, screens: [Screen]) {
+        let keys = Set(screens.map { RenderKey(background, $0.size, $0.scale) })
+        let ids = Set(screens.map(\.displayID))
+        lock.withLock {
+            current = background
+            rendered = rendered.filter { keys.contains($0.key) }
+            prepared = prepared.filter { ids.contains($0.key) && $0.value.background == background }
+        }
+    }
+
+    /// 启动时、换背景时、屏幕变了时调：清掉用不着的，在后台把当前背景按每块屏画好（几块屏一起画）。
+    /// 壁纸类只模糊已经抓到的壁纸，不为预热去抓屏
+    @MainActor
+    static func prewarm(background: CurtainBackground, screens: [NSScreen]) {
+        let list = screens.map(Screen.init)
+        shared.retain(background, screens: list)
+        Task.detached(priority: .utility) {
+            await withTaskGroup(of: Void.self) { group in
+                for s in list {
+                    group.addTask {
+                        if background.usesWallpaper {
+                            guard background == .blurred, let wp = await WallpaperStore.shared.cached(s.displayID) else { return }
+                            _ = shared.prepare(background, wp, for: s.displayID)
+                        } else {
+                            _ = shared.render(background, for: s)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+extension CurtainBackgroundCache.Screen {
+    @MainActor
+    init(_ screen: NSScreen) {
+        self.init(displayID: screen.displayID, size: screen.frame.size, scale: screen.backingScaleFactor)
     }
 }
 

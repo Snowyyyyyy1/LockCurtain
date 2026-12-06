@@ -22,11 +22,12 @@ actor WallpaperStore {
     func cached(_ id: CGDirectDisplayID) -> CGImage? { cache[id] }
     func store(_ id: CGDirectDisplayID, _ img: CGImage) { cache[id] = img }
     func invalidate() { cache.removeAll(); inflight.removeAll() }
+    /// 拔掉的屏不再留着它的壁纸（一张 5K 约 59 MB）
+    func retain(only ids: Set<CGDirectDisplayID>) { cache = cache.filter { ids.contains($0.key) } }
 
     /// 每次都重新抓（壁纸可能已更换），不重复并发；
     /// 失败时退回上次的缓存，都没有返回 nil（调用方退回黑底）
-    func image(for screen: NSScreen, content: SCShareableContent?, scale: CGFloat) async -> CGImage? {
-        let id = screen.displayID
+    func image(for id: CGDirectDisplayID, content: SCShareableContent?, scale: CGFloat) async -> CGImage? {
         if let t = inflight[id] { return await t.value ?? cache[id] }
 
         let task = Task<CGImage?, Never> { [weak self] in
@@ -87,7 +88,7 @@ enum WallpaperCapture {
     /// 不写任何文件：截到的画面只在这台机器的内存里，落盘的东西一样都不留。
     @discardableResult
     static func refreshOne(screen: NSScreen) async -> Bool {
-        guard let img = await WallpaperStore.shared.image(for: screen, content: nil,
+        guard let img = await WallpaperStore.shared.image(for: screen.displayID, content: nil,
                                                           scale: screen.backingScaleFactor) else { return false }
         NSLog("refresh display=%u %dx%d", screen.displayID, img.width, img.height)
         return true
@@ -100,12 +101,16 @@ enum WallpaperCapture {
         return try? await shoot(content: c, displayID: displayID, scale: 1)
     }
 
-    /// 异步抓所有屏幕，返回 [displayID: CGImage]
+    /// 异步抓所有屏幕（窗口列表只取一次，几块屏一起抓），返回 [displayID: CGImage]。
+    /// 顺便清掉已经拔掉的屏的缓存
+    @MainActor
     static func prewarm(screens: [NSScreen]) async -> [CGDirectDisplayID: CGImage] {
         var out: [CGDirectDisplayID: CGImage] = [:]
-        guard !screens.isEmpty else { return out }
+        let targets = screens.map { ($0.displayID, $0.backingScaleFactor) }
+        await WallpaperStore.shared.retain(only: Set(targets.map(\.0)))
+        guard !targets.isEmpty else { return out }
 
-        var content: SCShareableContent?
+        let content: SCShareableContent
         do {
             content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         } catch {
@@ -113,10 +118,14 @@ enum WallpaperCapture {
             return out
         }
 
-        for s in screens {
-            if let img = await WallpaperStore.shared.image(for: s, content: content, scale: s.backingScaleFactor) {
-                out[s.displayID] = img
-                NSLog("prewarm ok display=%u %dx%d", s.displayID, img.width, img.height)
+        await withTaskGroup(of: (CGDirectDisplayID, CGImage?).self) { group in
+            for (id, scale) in targets {
+                group.addTask { (id, await WallpaperStore.shared.image(for: id, content: content, scale: scale)) }
+            }
+            for await (id, img) in group {
+                guard let img else { continue }
+                out[id] = img
+                NSLog("prewarm ok display=%u %dx%d", id, img.width, img.height)
             }
         }
         return out

@@ -125,7 +125,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 UserDefaults.standard.observe(\.showMenuBarIcon) { [weak self] _, _ in
                     DispatchQueue.main.async { self?.applyAppearance() }
                 },
+                // 换了背景就在后台先画好，下次盖幕布第 0 帧就有图
+                UserDefaults.standard.observe(\.curtainBackground) { _, _ in
+                    DispatchQueue.main.async { Self.prewarmCurtainBackground() }
+                },
             ]
+            NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
+                                                   object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated { Self.prewarmCurtainBackground() }
+            }
+            Self.prewarmCurtainBackground()
             applyAppearance()
             writeStatus(collectStatus("normal"))
             startGuide.showIfNeeded()
@@ -154,6 +163,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     // ---------- Dock / 菜单栏图标 ----------
+    private static func prewarmCurtainBackground() {
+        CurtainBackgroundCache.prewarm(background: Prefs.curtainBackground, screens: NSScreen.screens)
+    }
+
     private func applyAppearance() {
         let policy: NSApplication.ActivationPolicy = Prefs.showDockIcon ? .regular : .accessory
         if NSApp.activationPolicy() != policy {

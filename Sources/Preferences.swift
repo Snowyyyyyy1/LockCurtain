@@ -87,4 +87,5 @@ enum AwayUnlock: String {
 extension UserDefaults {
     @objc dynamic var showDockIcon: Bool { bool(forKey: PrefKey.showDockIcon) }
     @objc dynamic var showMenuBarIcon: Bool { object(forKey: PrefKey.showMenuBarIcon) as? Bool ?? true }
+    @objc dynamic var curtainBackground: String? { string(forKey: PrefKey.curtainBackground) }
 }

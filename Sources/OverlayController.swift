@@ -222,13 +222,16 @@ final class OverlayController {
         return true
     }
 
-    /// 给当前每块屏建窗、上屏，壁纸异步补上；建完把当前布局记为基线
+    /// 给当前每块屏建窗、上屏，背景缓存里有就第 0 帧贴上，没有的异步补上；建完把当前布局记为基线
     private func buildWindows() {
         let screens = NSScreen.screens
+        let bg = Prefs.curtainBackground
+        let list = screens.map(CurtainBackgroundCache.Screen.init)
 
-        // 1) 立刻建窗、上屏。此时是黑底，绝不阻塞主线程。
-        for screen in screens {
+        // 1) 立刻建窗、上屏。背景只查缓存（预热过就有），没有就先黑底，绝不阻塞主线程。
+        for (screen, info) in zip(screens, list) {
             let (win, layer) = buildWindow(for: screen)
+            layer.contents = CurtainBackgroundCache.shared.immediate(bg, for: info)
             win.orderFrontRegardless()
             windows.append(win)
             wallpaperLayers[screen.displayID] = layer
@@ -246,31 +249,33 @@ final class OverlayController {
         NSLog("overlay windows built, %d windows (screens=%d, space=%d)", windows.count, screens.count, space == nil ? 0 : 1)
 
         // 2) 背景异步补上，都没有就保持黑底，不影响退出。
-        //    壁纸类先用上次的缓存，再换成新抓的（壁纸可能已更换）；程序画的图在后台线程按屏幕尺寸画
-        let bg = Prefs.curtainBackground
+        //    壁纸类先用上次抓的，再换成新抓的（壁纸可能已更换）；程序画的图缺哪块屏就在后台补画，几块屏一起画
         Task { @MainActor in
             if bg.usesWallpaper {
-                for s in screens {
+                for s in list {
                     if let img = await WallpaperStore.shared.cached(s.displayID) { await self.applyBackground(img, bg, to: s.displayID) }
                 }
                 let images = await WallpaperCapture.prewarm(screens: screens)
                 for (id, img) in images { await self.applyBackground(img, bg, to: id) }
                 NSLog("wallpaper applied %d/%d (%@)", images.count, screens.count, bg.rawValue)
             } else {
-                for s in screens {
-                    let size = s.frame.size, scale = s.backingScaleFactor
-                    if let img = await Task.detached(operation: { bg.render(size: size, scale: scale) }).value {
-                        self.applyWallpaper(img, to: s.displayID)
+                let missing = list.filter { CurtainBackgroundCache.shared.immediate(bg, for: $0) == nil }
+                await withTaskGroup(of: (CGDirectDisplayID, CGImage?).self) { group in
+                    for s in missing {
+                        group.addTask { (s.displayID, CurtainBackgroundCache.shared.render(bg, for: s)) }
+                    }
+                    for await (id, img) in group {
+                        if let img { self.applyWallpaper(img, to: id) }
                     }
                 }
-                NSLog("background %@ applied", bg.rawValue)
+                NSLog("background %@ applied (%d/%d from cache)", bg.rawValue, list.count - missing.count, list.count)
             }
         }
     }
 
-    /// 抓到的壁纸按背景处理（模糊）再贴，处理放在后台线程
+    /// 抓到的壁纸按背景处理（模糊）再贴，处理放在后台线程；同一张原图只模糊一次
     private func applyBackground(_ img: CGImage, _ bg: CurtainBackground, to id: CGDirectDisplayID) async {
-        applyWallpaper(bg == .wallpaper ? img : await Task.detached { bg.prepare(img) }.value, to: id)
+        applyWallpaper(await Task.detached { CurtainBackgroundCache.shared.prepare(bg, img, for: id) }.value, to: id)
     }
 
     /// 遮罩已经撤掉时 wallpaperLayers 是空的，什么也不做
