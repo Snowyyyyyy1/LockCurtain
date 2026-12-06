@@ -213,25 +213,33 @@ final class OverlayController {
         }
         self.mode = mode
         armedAt = Date().addingTimeInterval(1)
-        if mode == .away { power.engage(); awayUnlock = Prefs.awayUnlock }
+        if mode == .away {
+            power.engage()
+            awayUnlock = Prefs.awayUnlock
+            if awayUnlock == .systemAuth { UnlockPanel.prefetchUserPicture() }
+        }
         currentLevel = overlayLevel.rawValue
-        buildWindows()
+        buildWindows(fadeIn: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
         NSLog("overlay shown (%@)", "\(mode)")
         installExitMonitors()
         startWatchdog()
         return true
     }
 
-    /// 给当前每块屏建窗、上屏，背景缓存里有就第 0 帧贴上，没有的异步补上；建完把当前布局记为基线
-    private func buildWindows() {
+    /// 给当前每块屏建窗、上屏，背景缓存里有就第 0 帧贴上，没有的异步补上；建完把当前布局记为基线。
+    /// fadeIn：从透明淡入（刚盖上时）；重建窗口时不淡入，不能露出桌面
+    private func buildWindows(fadeIn: Bool = false) {
         let screens = NSScreen.screens
         let bg = Prefs.curtainBackground
         let list = screens.map(CurtainBackgroundCache.Screen.init)
 
         // 1) 立刻建窗、上屏。背景只查缓存（预热过就有），没有就先黑底，绝不阻塞主线程。
+        var missing: [CurtainBackgroundCache.Screen] = []
         for (screen, info) in zip(screens, list) {
             let (win, layer) = buildWindow(for: screen)
             layer.contents = CurtainBackgroundCache.shared.immediate(bg, for: info)
+            if layer.contents == nil { missing.append(info) }
+            if fadeIn { win.alphaValue = 0 }
             win.orderFrontRegardless()
             windows.append(win)
             wallpaperLayers[screen.displayID] = layer
@@ -245,12 +253,19 @@ final class OverlayController {
             rebuildWindows()
             return
         }
+        if fadeIn {
+            let built = windows
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = Self.fadeInDuration
+                for w in built { w.animator().alphaValue = Self.curtainAlpha }
+            }
+        }
         screenCoalescer.seed(Self.currentLayout())
         NSLog("overlay windows built, %d windows (screens=%d, space=%d)", windows.count, screens.count, space == nil ? 0 : 1)
 
         // 2) 背景异步补上，都没有就保持黑底，不影响退出。
         //    壁纸类先用上次抓的，再换成新抓的（壁纸可能已更换）；程序画的图缺哪块屏就在后台补画，几块屏一起画
-        Task { @MainActor in
+        Task { @MainActor [missing] in
             if bg.usesWallpaper {
                 for s in list {
                     if let img = await WallpaperStore.shared.cached(s.displayID) { await self.applyBackground(img, bg, to: s.displayID) }
@@ -259,7 +274,6 @@ final class OverlayController {
                 for (id, img) in images { await self.applyBackground(img, bg, to: id) }
                 NSLog("wallpaper applied %d/%d (%@)", images.count, screens.count, bg.rawValue)
             } else {
-                let missing = list.filter { CurtainBackgroundCache.shared.immediate(bg, for: $0) == nil }
                 await withTaskGroup(of: (CGDirectDisplayID, CGImage?).self) { group in
                     for s in missing {
                         group.addTask { (s.displayID, CurtainBackgroundCache.shared.render(bg, for: s)) }
@@ -576,6 +590,7 @@ final class OverlayController {
         locking = true
         defer { locking = false }
         if !sessionLocked() {
+            showStatus(Self.lockingText)
             suppressLockShow = true
             lockUIShown = false
             if Self.lockScreen() {
@@ -587,7 +602,8 @@ final class OverlayController {
                     waited += 1
                 }
                 if lockUIShown {
-                    try? await Task.sleep(for: .milliseconds(1500))     // 等淡入做完，留余量
+                    try? await Task.sleep(for: Self.lockUISettle)
+                    await fadeOut()
                 } else if sessionLocked() {
                     NSLog("lockThenHide: 5 秒内没等到锁屏界面显示，照样撤遮罩")
                 }
@@ -598,6 +614,30 @@ final class OverlayController {
             }
         }
         hide()
+    }
+
+    /// 幕布上那行提示换成 text（每块屏都换）；那行原来不显示就补上
+    private func showStatus(_ text: String) {
+        for w in windows {
+            guard let stack = w.contentView?.subviews.lazy.compactMap({ $0 as? NSStackView }).first else { continue }
+            if let label = stack.arrangedSubviews.first(where: { $0.identifier == Self.subtitleID }) as? NSTextField {
+                label.stringValue = text
+            } else {
+                stack.addArrangedSubview(Self.textLabel(text, font: Self.subtitleFont, id: Self.subtitleID))
+            }
+        }
+    }
+
+    /// 淡出全部遮罩窗口；系统开了「减弱动态效果」就不淡，直接返回
+    private func fadeOut() async {
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        let fading = windows
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = Self.fadeOutDuration
+                for w in fading { w.animator().alphaValue = 0 }
+            }, completionHandler: { done.resume() })
+        }
     }
 
     /// 不依赖辅助功能权限的锁屏（login.framework 私有 API）。看门狗触发时
@@ -634,6 +674,15 @@ final class OverlayController {
     /// 实测 2026-10-28，它和 0.999 一样截得到、被盖住的 app 认为自己可见；0.9999999999 会被舍入成 1，整屏全黑。
     /// 透出约千万分之六，HDR 高光也看不出来
     private static let curtainAlpha = CGFloat(Float(1).nextDown)
+    /// 盖上时淡入、锁屏后淡出（系统开了「减弱动态效果」就不淡）
+    private static let fadeInDuration: TimeInterval = 0.15
+    private static let fadeOutDuration: TimeInterval = 0.25
+    /// 锁屏界面开始显示后再等多久开始淡出：系统的时钟和密码框还在淡入（实测通知后 0.2～0.9 秒），
+    /// 等一会儿再撤、撤的时候再淡出 0.25 秒，露出来的是已经成形的锁屏
+    private static let lockUISettle: Duration = .milliseconds(450)
+    /// 按下以后马上换成这行，表示已经收到、正在锁屏
+    private static let lockingText = "正在锁屏…"
+    private static let subtitleID = NSUserInterfaceItemIdentifier("curtainSubtitle")
 
     private func buildWindow(for screen: NSScreen) -> (NSWindow, CALayer) {
         let w = OverlayWindow(contentRect: screen.frame, styleMask: [], backing: .buffered, defer: false)
@@ -732,21 +781,13 @@ final class OverlayController {
     /// 图案下面的标题和提示，设置里可改，空的那行不显示。
     /// 宽度跟着文字走，超过 480pt 换行（原来定死 194pt，默认标题要 214pt，末尾的 "ac" 被裁掉）
     private func buildText(for mode: CurtainMode) -> NSView {
-        let lines: [(String, NSFont)] = [
-            (Prefs.curtainTitle, .systemFont(ofSize: 15, weight: .medium)),
-            (Prefs.curtainSubtitle(for: mode, unlock: mode == .away ? awayUnlock : Prefs.awayUnlock),
-             .systemFont(ofSize: 12, weight: .semibold)),
+        let lines: [(String, NSFont, NSUserInterfaceItemIdentifier?)] = [
+            (Prefs.curtainTitle, .systemFont(ofSize: 15, weight: .medium), nil),
+            (Prefs.curtainSubtitle(for: mode, unlock: mode == .away ? awayUnlock : Prefs.awayUnlock), Self.subtitleFont, Self.subtitleID),
         ]
-        let labels = lines.compactMap { text, font -> NSTextField? in
+        let labels = lines.compactMap { text, font, id -> NSTextField? in
             let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { return nil }
-            let l = NSTextField(wrappingLabelWithString: text)
-            l.font = font
-            l.textColor = NSColor.white.withAlphaComponent(0.5)
-            l.alignment = .center
-            l.preferredMaxLayoutWidth = 480
-            l.translatesAutoresizingMaskIntoConstraints = false
-            return l
+            return text.isEmpty ? nil : Self.textLabel(text, font: font, id: id)
         }
 
         let stack = NSStackView(views: labels)
@@ -755,6 +796,19 @@ final class OverlayController {
         stack.spacing = 15
         stack.translatesAutoresizingMaskIntoConstraints = false
         return stack
+    }
+
+    private static let subtitleFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
+
+    private static func textLabel(_ text: String, font: NSFont, id: NSUserInterfaceItemIdentifier?) -> NSTextField {
+        let l = NSTextField(wrappingLabelWithString: text)
+        l.font = font
+        l.textColor = NSColor.white.withAlphaComponent(0.5)
+        l.alignment = .center
+        l.preferredMaxLayoutWidth = 480
+        l.translatesAutoresizingMaskIntoConstraints = false
+        l.identifier = id
+        return l
     }
 
     // MARK: - 壁纸采集（菜单用，异步）

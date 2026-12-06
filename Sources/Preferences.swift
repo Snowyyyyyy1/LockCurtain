@@ -25,6 +25,9 @@ enum PrefKey {
     /// 遮罩文字：图案下面的标题和提示，空字符串 = 不显示这一行
     static let curtainTitle = "curtainTitle"
     static let curtainSubtitle = "curtainSubtitle"
+    /// 盖上幕布的全局快捷键：虚拟键码 + Carbon 修饰键（GlobalHotKey.swift）。没有这两个 key = 没设
+    static let awayHotKeyCode = "awayHotKeyCode"
+    static let awayHotKeyModifiers = "awayHotKeyModifiers"
     /// 让手机走网络连这台电脑（PhonePairing 的 TCP 监听）。默认关
     static let phoneOverNetwork = PhonePairing.networkDefaultsKey
 }
@@ -46,6 +49,25 @@ enum Prefs {
     /// 离开模式回来时怎么撤（默认先锁屏）
     static var awayUnlock: AwayUnlock {
         UserDefaults.standard.string(forKey: PrefKey.awayUnlock).flatMap(AwayUnlock.init(rawValue:)) ?? .lockScreen
+    }
+    /// 盖上幕布的全局快捷键（默认没有）
+    static var awayHotKey: HotKeyCombo? {
+        get {
+            let d = UserDefaults.standard
+            guard let code = d.object(forKey: PrefKey.awayHotKeyCode) as? Int,
+                  let mods = d.object(forKey: PrefKey.awayHotKeyModifiers) as? Int else { return nil }
+            return HotKeyCombo(keyCode: UInt32(code), modifiers: UInt32(mods))
+        }
+        set {
+            let d = UserDefaults.standard
+            if let newValue {
+                d.set(Int(newValue.modifiers), forKey: PrefKey.awayHotKeyModifiers)
+                d.set(Int(newValue.keyCode), forKey: PrefKey.awayHotKeyCode)
+            } else {
+                d.removeObject(forKey: PrefKey.awayHotKeyCode)
+                d.removeObject(forKey: PrefKey.awayHotKeyModifiers)
+            }
+        }
     }
     /// 手机能不能走网络连这台电脑（默认关，用户在「设置 › 手机」里打开）。起 / 停监听走 PhonePairing.setNetworkEnabled
     static var phoneOverNetwork: Bool { UserDefaults.standard.bool(forKey: PrefKey.phoneOverNetwork) }

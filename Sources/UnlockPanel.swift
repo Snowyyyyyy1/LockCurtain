@@ -87,17 +87,29 @@ final class UnlockPanel: NSPanel {
         hintLabel.stringValue = on ? "触控 ID 或输入密码" : "输入密码"
     }
 
-    /// 账户头像：OpenDirectory 里用户记录的 JPEGPhoto（第一个值是 Data），读不到用系统头像图标
-    static func userPicture() -> NSImage? {
-        if let node = try? ODNode(session: ODSession.default(), type: ODNodeType(kODNodeTypeAuthentication)),
-           let record = try? node.record(withRecordType: kODRecordTypeUsers, name: NSUserName(),
-                                         attributes: [kODAttributeTypeJPEGPhoto]),
-           let values = try? record.values(forAttribute: kODAttributeTypeJPEGPhoto),
-           let data = values.first as? Data,
-           let image = NSImage(data: data) {
-            return image
+    /// prefetchUserPicture 读到的账户头像；还没读到时面板先用系统头像图标
+    private static var prefetchedPicture: NSImage?
+
+    /// 进离开模式时调：在后台读一次头像。读 OpenDirectory 是一次跨进程调用，弹面板时不在主线程上等它
+    static func prefetchUserPicture() {
+        Task.detached(priority: .utility) {
+            guard let data = userPictureData() else { return }
+            await MainActor.run { prefetchedPicture = NSImage(data: data) }
         }
-        return NSImage(systemSymbolName: "person.crop.circle.fill", accessibilityDescription: nil)
+    }
+
+    /// 账户头像：OpenDirectory 里用户记录的 JPEGPhoto（第一个值是 Data）。会阻塞，别在主线程调
+    nonisolated static func userPictureData() -> Data? {
+        guard let node = try? ODNode(session: ODSession.default(), type: ODNodeType(kODNodeTypeAuthentication)),
+              let record = try? node.record(withRecordType: kODRecordTypeUsers, name: NSUserName(),
+                                            attributes: [kODAttributeTypeJPEGPhoto]),
+              let values = try? record.values(forAttribute: kODAttributeTypeJPEGPhoto) else { return nil }
+        return values.first as? Data
+    }
+
+    /// 预先读好的头像，没有就用系统头像图标；不碰 OpenDirectory
+    static func userPicture() -> NSImage? {
+        prefetchedPicture ?? NSImage(systemSymbolName: "person.crop.circle.fill", accessibilityDescription: nil)
     }
 
     private func buildContent(ctx: LAContext?) {

@@ -18,6 +18,10 @@ struct AppActions {
     var openStartGuide: () -> Void
     /// 蓝牙权限还没问过：建 CBCentralManager 让系统弹框
     var requestBluetooth: () -> Void
+    /// 换盖上幕布的快捷键（nil = 清除）：存进设置、重新注册。返回注册上没有
+    var setAwayHotKey: (HotKeyCombo?) -> Bool
+    /// 录快捷键时先停掉现在的那个，免得按到它直接盖上幕布；录完传 false 恢复
+    var suspendAwayHotKey: (Bool) -> Void
 }
 
 /// 设置窗口现在在哪一页；面板「手机」一行、右键菜单「到指定时间…」从外面切页
@@ -187,6 +191,12 @@ private struct GeneralPane: View {
     var body: some View {
         Form {
             Section {
+                // 读 Prefs 而不是直接用 @AppStorage 的值：旧版本的英文默认文案要当成没改过
+                CurtainMiniPreview(background: background, thumbnail: backgroundThumbs[background], art: art,
+                                   title: Prefs.curtainTitle,
+                                   subtitle: Prefs.curtainSubtitle(for: .away, unlock: awayUnlock))
+            }
+            Section {
                 Toggle("登录时打开 LockCurtain", isOn: Binding(get: { loginStatus == .enabled }, set: setOpenAtLogin))
             } header: {
                 Text("启动")
@@ -332,6 +342,62 @@ private struct GeneralPane: View {
 }
 
 /// 图案缩略图：深色底上画一份，选中的那个在动
+/// 设置页顶上的幕布小样（16:10）：选中的背景、图案、标题和提示，按幕布上的位置和字号排，
+/// 整体按一块 800×500 点的屏缩小。图案停在一帧（下面选中的图案格子在动）
+private struct CurtainMiniPreview: View {
+    let background: CurtainBackground
+    let thumbnail: CGImage?
+    let art: CurtainArt
+    let title: String
+    let subtitle: String
+
+    private static let screen = CGSize(width: 800, height: 500)
+
+    var body: some View {
+        GeometryReader { geo in
+            let k = geo.size.width / Self.screen.width
+            ZStack {
+                Color.black
+                if let thumbnail {
+                    Image(decorative: thumbnail, scale: 1).resizable().scaledToFill()
+                }
+                Color.black.opacity(background.dim)
+                if art != .none {
+                    CurtainArtView(art: art, animated: false)
+                        .frame(width: art.size, height: art.size)
+                        .position(x: Self.screen.width / 2, y: Self.screen.height / 2 + art.offsetY)
+                }
+                // 和 OverlayController.buildText 一样：顶边在屏幕中线下 10 点，最宽 480 点
+                VStack(spacing: 15) {
+                    line(title, .system(size: 15, weight: .medium))
+                    line(subtitle, .system(size: 12, weight: .semibold))
+                }
+                .frame(maxWidth: 480)
+                .padding(.top, Self.screen.height / 2 + 10)
+                .frame(width: Self.screen.width, height: Self.screen.height, alignment: .top)
+            }
+            .frame(width: Self.screen.width, height: Self.screen.height)
+            .clipped()
+            .scaleEffect(k, anchor: .topLeading)
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
+        }
+        .aspectRatio(16 / 10, contentMode: .fit)
+        .frame(maxWidth: 420)
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("幕布预览：\(background.title)背景，\(art.title)")
+    }
+
+    @ViewBuilder
+    private func line(_ text: String, _ font: Font) -> some View {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !t.isEmpty {
+            Text(t).font(font).foregroundStyle(.white.opacity(0.5)).multilineTextAlignment(.center)
+        }
+    }
+}
+
 private struct ArtTile: View {
     let art: CurtainArt
     let selected: Bool
@@ -392,12 +458,13 @@ private struct BackgroundTile: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
-    /// 每种背景一张缩略图：程序画的按 480×300 点画，壁纸类用主屏的当前壁纸；纯黑没有图
+    /// 每种背景一张缩略图：程序画的按 480×300 点、每点 1.5 像素画（顶上的幕布小样放大了也不糊），
+    /// 壁纸类用主屏的当前壁纸；纯黑没有图
     static func thumbnails() async -> [CurtainBackground: CGImage] {
         var out = await Task.detached {
             var drawn: [CurtainBackground: CGImage] = [:]
             for b in CurtainBackground.allCases {
-                drawn[b] = b.render(size: CGSize(width: 480, height: 300), scale: 0.4)
+                drawn[b] = b.render(size: CGSize(width: 480, height: 300), scale: 1.5)
             }
             return drawn
         }.value
@@ -410,6 +477,64 @@ private struct BackgroundTile: View {
 }
 
 // MARK: - 离开模式
+
+/// 「快捷键」一行：点「按下快捷键…」后录下一次带 ⌘ / ⌃ / ⌥ 的按键，Esc 取消；「清除」删掉
+private struct HotKeyRecorder: View {
+    let actions: AppActions
+    @State private var combo = Prefs.awayHotKey
+    @State private var recording = false
+    @State private var monitor: Any?
+    @State private var message: String?
+
+    var body: some View {
+        LabeledContent {
+            HStack {
+                if recording {
+                    Text("按下快捷键…").foregroundStyle(.secondary)
+                    Button("取消") { stop() }
+                } else {
+                    Button(combo?.display ?? "按下快捷键…") { start() }
+                    if combo != nil { Button("清除") { save(nil) } }
+                }
+            }
+        } label: {
+            Text("快捷键")
+            Text(message ?? "在任何 App 里按它都会盖上幕布")
+                .foregroundStyle(message == nil ? Color.secondary : Color.red)
+        }
+        .onDisappear { stop() }
+    }
+
+    private func start() {
+        message = nil
+        recording = true
+        actions.suspendAwayHotKey(true)
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            if HotKeyCombo.isCancel(event) {
+                stop()
+            } else if let c = HotKeyCombo(event: event) {
+                stop()
+                save(c)
+            } else {
+                message = "要带 ⌘、⌃ 或 ⌥"
+            }
+            return nil
+        }
+    }
+
+    private func stop() {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+        if recording { actions.suspendAwayHotKey(false) }
+        recording = false
+    }
+
+    private func save(_ c: HotKeyCombo?) {
+        let ok = actions.setAwayHotKey(c)
+        combo = c
+        message = ok ? nil : "\(c?.display ?? "") 被别的 App 占用了，换一个"
+    }
+}
 
 private struct AwayPane: View {
     let actions: AppActions
@@ -434,6 +559,7 @@ private struct AwayPane: View {
                     Text("验证 Mac 密码或触控 ID，通过后撤下幕布").tag(AwayUnlock.systemAuth)
                 }
                 Button("盖上幕布", action: actions.enterAway)
+                HotKeyRecorder(actions: actions)
             } header: {
                 Text("离开模式")
             } footer: {

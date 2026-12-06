@@ -51,7 +51,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         grabWallpaper: { [overlay] done in overlay.grabWallpaperNow(done) },
         openPairing: { [weak self] in self?.pairingWindow.show() },
         openStartGuide: { [weak self] in self?.startGuide.show() },
-        requestBluetooth: { [pairing] in pairing.prepare() }), pairing: pairing, keepAwake: keepAwake)
+        requestBluetooth: { [pairing] in pairing.prepare() },
+        setAwayHotKey: { [hotKey] combo in
+            Prefs.awayHotKey = combo
+            return hotKey.register(combo)
+        },
+        suspendAwayHotKey: { [hotKey] paused in hotKey.register(paused ? nil : Prefs.awayHotKey) }),
+        pairing: pairing, keepAwake: keepAwake)
+    /// 盖上幕布的全局快捷键（设置里录，默认没有）
+    private let hotKey = GlobalHotKey()
     private lazy var startGuide = StartGuideController(pairing: pairing) { [weak self] in self?.pairingWindow.show() }
     /// N2 的提示框正开着：手机连发几次 away 也只弹一个
     private var missingAXAlertShowing = false
@@ -135,6 +143,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 MainActor.assumeIsolated { Self.prewarmCurtainBackground() }
             }
             Self.prewarmCurtainBackground()
+            hotKey.onPress = { [overlay] in overlay.enterAway() }
+            hotKey.register(Prefs.awayHotKey)
             applyAppearance()
             writeStatus(collectStatus("normal"))
             startGuide.showIfNeeded()
