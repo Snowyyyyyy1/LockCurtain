@@ -1,6 +1,7 @@
-// SleepSelfTest —— 验证 windows/LockCurtain 里和睡眠有关的两个解析：
+// SleepSelfTest —— 验证 windows/LockCurtain 里和睡眠有关的两个解析和 powercfg 快照的缓存：
 //   SleepBlockers.Parse   powercfg /requests 的输出 → 谁在阻止睡眠
 //   SleepHistory.Sleeps   系统日志的睡眠 / 唤醒事件 → 过去 24 小时睡着的时段
+//   SharedSnapshot        powercfg 快照的短时缓存：同时来要只读一次、有效期内不重读、失败不缓存
 //
 // 运行（在 Mac 上也能跑，不需要 Windows）：
 //   cd windows/Tests/SleepSelfTest && dotnet run
@@ -77,6 +78,30 @@ Check(touching.Count == 1 && touching[0] == new Span(H(6), H(4)), "首尾相接�
 var unordered = Sleeps(Woke(2, 1), Woke(12, 11));
 Check(unordered.Count == 2 && unordered[0].Start < unordered[1].Start, "事件乱序 -> 结果按时间排");
 Check(Sleeps().Count == 0 && SleepHistory.Total(Sleeps()) == TimeSpan.Zero, "没有事件 -> 没有睡眠");
+
+Console.WriteLine("== 快照共用（SharedSnapshot）==");
+var reads = 0;
+var slow = new SharedSnapshot<int>(() =>
+{
+    Thread.Sleep(200);
+    return Interlocked.Increment(ref reads);
+}, TimeSpan.FromSeconds(1.8));
+var together = Enumerable.Range(0, 8).Select(_ => Task.Run(slow.Get)).ToArray();
+Task.WaitAll(together);
+Check(reads == 1 && together.All(t => t.Result == 1), "8 个同时来要 -> 只读一次，都拿到这一次的结果");
+Check(slow.Get() == 1 && reads == 1, "刚读完马上再要 -> 用缓存，不再读");
+var expiring = new SharedSnapshot<int>(() => Interlocked.Increment(ref reads), TimeSpan.Zero);
+reads = 0;
+expiring.Get();
+expiring.Get();
+Check(reads == 2, "过了有效期 -> 重新读");
+var attempts = 0;
+var flaky = new SharedSnapshot<int>(() => ++attempts == 1 ? throw new InvalidOperationException("boom") : attempts,
+                                    TimeSpan.FromSeconds(1.8));
+var threw = false;
+try { flaky.Get(); }
+catch (InvalidOperationException) { threw = true; }
+Check(threw && flaky.Get() == 2, "读失败 -> 异常交给调用方、不缓存，下一次重新读");
 
 Console.WriteLine(failures == 0
     ? $"全部通过（共 {total} 项）"

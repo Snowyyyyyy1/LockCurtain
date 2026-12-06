@@ -36,6 +36,8 @@ internal sealed class Settings
     public bool AwayKeepDisplayOn { get; set; } = true;
     /// 离开模式下把内置屏亮度调到 0，撤遮罩时恢复
     public bool AwayDimBrightness { get; set; }
+    /// 盖上幕布（离开模式）的全局快捷键：WinForms 的 Keys 值（键码 | Control | Alt | Shift），null = 没设（GlobalHotkey.cs）
+    public int? AwayHotkey { get; set; }
     /// 正在进行的保持唤醒，退出 LockCurtain 后下次启动接着来（见 KeepAwake.cs）；null 是没开
     public KeepAwakeSaved? KeepAwake { get; set; }
     /// 每天自动检查一次更新（Updater.cs），发现新版本时提示

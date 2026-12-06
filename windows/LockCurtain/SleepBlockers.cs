@@ -11,6 +11,9 @@
 // 请求不一定有原因那一行，下一行可能直接是下一节。
 // 每个请求一行「[PROCESS] 路径」「[SERVICE] 名字」「[DRIVER] 名字」，下一行是程序自己写的原因。
 // 服务和驱动算系统的，只计个数（Mac 版也不逐个列系统服务）；LockCurtain 自己不算。
+//
+// 托盘面板每 2 秒、规则每 5 秒、规则页都来要，每次都起一个 powercfg 进程。Snapshot() 经过 SharedSnapshot：
+// 1.8 秒内再来直接给上一次的结果；正在读的时候来的调用等同一次读的结果，不另起进程。
 
 using System.Diagnostics;
 using System.Text;
@@ -29,9 +32,13 @@ internal static class SleepBlockers
     static readonly string[] BlockingSections = { "DISPLAY:", "SYSTEM:", "AWAYMODE:" };
     static readonly string[] KnownSections = { "DISPLAY:", "SYSTEM:", "AWAYMODE:", "EXECUTION:", "PERFBOOST:", "ACTIVELOCKSCREEN:" };
     static readonly string Self = RuleFacts.Normalize(Path.GetFileName(Environment.ProcessPath ?? "LockCurtain"));
+    /// 比托盘面板的 2 秒刷新短一点：面板每次刷新都拿到新读的结果，同一轮里别的调用共用它
+    static readonly SharedSnapshot<SleepBlockerSnapshot?> Shared = new(Read, TimeSpan.FromSeconds(1.8));
 
-    /// 读不到（没有管理员权限、powercfg 出错）时返回 null
-    public static SleepBlockerSnapshot? Snapshot()
+    /// 读不到（没有管理员权限、powercfg 出错）时返回 null。可以在任何线程上调，可能等一次正在跑的 powercfg（最多 5 秒）
+    public static SleepBlockerSnapshot? Snapshot() => Shared.Get();
+
+    static SleepBlockerSnapshot? Read()
     {
         string output;
         try
@@ -103,5 +110,49 @@ internal static class SleepBlockers
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
         try { return Encoding.GetEncoding((int)Native.GetOEMCP()); }
         catch (Exception e) when (e is ArgumentException or NotSupportedException) { return Encoding.UTF8; }
+    }
+}
+
+/// 短时缓存 + 同一时间只读一次：ttl 内再调直接给上一次的结果（从读完算起）；正在读时来的调用等这一次的结果。
+/// 读抛异常时不缓存，异常交给这一次的所有调用方，下一次调用重新读
+internal sealed class SharedSnapshot<T>(Func<T> read, TimeSpan ttl)
+{
+    readonly object gate = new();
+    readonly Stopwatch clock = Stopwatch.StartNew();
+    (TimeSpan At, T Value)? last;
+    Task<T>? reading;
+
+    public T Get()
+    {
+        Task<T>? shared;
+        TaskCompletionSource<T>? mine = null;
+        lock (gate)
+        {
+            if (last is { } hit && clock.Elapsed - hit.At < ttl) return hit.Value;
+            shared = reading;
+            if (shared == null)
+            {
+                mine = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+                reading = mine.Task;
+            }
+        }
+        if (shared != null) return shared.GetAwaiter().GetResult();
+        try
+        {
+            var value = read();
+            lock (gate)
+            {
+                last = (clock.Elapsed, value);
+                reading = null;
+            }
+            mine!.SetResult(value);
+            return value;
+        }
+        catch (Exception e)
+        {
+            lock (gate) reading = null;
+            mine!.SetException(e);
+            throw;
+        }
     }
 }

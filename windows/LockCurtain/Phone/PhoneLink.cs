@@ -20,6 +20,7 @@
 //   * RSSI：WinRT 没有「读已连接设备的 RSSI」（Mac 用 readRSSI）。改用这台手机的广播包 RSSI：手机连着以后照样在广播，
 //     扫描器一直开着，每 2 秒取过去 2 秒里收到的、和连接同一个蓝牙地址的广播包的 RSSI 平均值当一次样本；
 //     这 2 秒里一个都没收到就不记（不够 3 次就是「不够近」，宁可不撤）。门槛和 Mac 一样：最近 3 次的中位数 >= -65 dBm。
+//     样本只给撤下幕布用：幕布撤着时不取，盖上的那一刻先取一次（广播包一直在记，不用等 2 秒）。
 //   * 蓝牙开关：Windows.Devices.Radios 的 Radio.StateChanged。关了就把所有连接当作已断（和 Mac 1331f8f 的修正一样，
 //     不等逐个断开回调），开了就重启扫描、重连记得的手机。
 //   * 睡眠 / 唤醒：SystemEvents.PowerModeChanged。睡前丢掉所有连接、停扫描；醒来 3 秒后重新开始。
@@ -39,6 +40,8 @@
 // 手机撤下幕布：幕布盖着、手机连着并认过身份时，每 2 秒往手机收件箱写一条签名的问询（Poll + 新 nonce），手机回签名的
 // Presence（此刻解锁着 / 锁着 / 关着）。签名和计数由 PairingAuthority 验，撤不撤由 LiftGate 判（新鲜、边沿、近），
 // 撤就调 OnLift（只撤 LockCurtain 的遮罩，不碰 Windows 锁屏，也绝不解锁 Windows），再回手机一条签名的 LiftResult。
+// 手机刚解锁时可以发签名的 lift-poll 命令（只走蓝牙，NetworkPolicy 不放行）：幕布盖着就马上取一次 RSSI、发一条问询，
+// 不用等下一个 2 秒；幕布撤着时什么也不做。老版本的手机不发它，照旧每 2 秒一问。
 //
 // 线程（1.0.4-beta.2 起，修「手机走开再回来，程序无响应」）：
 //   * 状态（peers、gates、码、阶段…）仍然只在 UI 线程上读写，不加锁。
@@ -636,7 +639,11 @@ internal sealed class PhoneLink
         PhoneLog.Write($"lift: curtain {(closed ? "covered" : "uncovered")}");
         gateway.ReportCurtain(closed);
         foreach (var peer in peers.Values)
+        {
             if (peer.PhoneID is { } id && authority.StateMessage(closed, id) is { } m) Send(m, peer);
+            // 幕布撤着时不取样本；盖上这一刻先取一个，撤下要的 3 个样本早 2 秒攒够
+            if (closed && peer.Subscribed && !peer.Closed) SampleRssi(peer, now);
+        }
     }
 
     // MARK: - 扫描 / 连接
@@ -1348,7 +1355,8 @@ internal sealed class PhoneLink
         var now = DateTime.UtcNow;
         foreach (var peer in peers.Values.Where(p => p.Subscribed && !p.Closed).ToList())
         {
-            SampleRssi(peer, now);
+            // RSSI 只给撤下幕布用，幕布撤着时不取
+            if (curtainClosed) SampleRssi(peer, now);
             Poll(peer);
             if (peer.PhoneID is { } id) NoteSeen(id, now, force: false);
         }
@@ -1381,12 +1389,13 @@ internal sealed class PhoneLink
         return g;
     }
 
-    /// 幕布盖着、手机认过身份：发一条签名的问询（新 nonce）
-    void Poll(Peer peer)
+    /// 幕布盖着、手机认过身份：发一条签名的问询（新 nonce）。
+    /// immediate：手机的 lift-poll 要的，排在刚排进去的命令回执后面，不管写队列空不空
+    void Poll(Peer peer, bool immediate = false)
     {
         if (!curtainClosed || peer.PhoneID is not { } id || !peer.Subscribed || peer.Link == null) return;
         // 上一条还没写完（手机没回执）就不再堆
-        if (peer.WriteQueue.Count > 0 || peer.Writing)
+        if (!immediate && (peer.WriteQueue.Count > 0 || peer.Writing))
         {
             if (logThrottle.ShouldLog($"poll.{id}", "skipped", DateTime.UtcNow, RepeatLogEvery))
                 PhoneLog.Write($"lift: poll skipped for {Who(id)}: previous write still pending");
@@ -1611,6 +1620,13 @@ internal sealed class PhoneLink
                 break;
             case "away":
                 if (OnCommand is { } run) _ = run("away");
+                break;
+            case "lift-poll":
+                // 只会从蓝牙来（NetworkPolicy 不放行）。幕布撤着时 Poll 自己就不发
+                if (!curtainClosed) break;
+                PhoneLog.Write($"lift: lift-poll from {Who(phoneID)}: rssi sample + poll now");
+                SampleRssi(peer, DateTime.UtcNow);
+                Poll(peer, immediate: true);
                 break;
             case var other when other.Length > 0:
                 // Mac 把别的命令也交给命令通道；这里只认手机真会发的 away，别的不执行

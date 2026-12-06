@@ -66,8 +66,7 @@ internal sealed class CurtainRule
 
     public bool Matches(RuleFacts f)
     {
-        if (!Enabled || !HasConditions) return false;
-        if (IdleMinutes is { } m && f.IdleSeconds < (double)(m * 60)) return false;
+        if (!MatchesCheap(f)) return false;
         // 规则里的名字要先规范化，运行中的名字已经是规范化后的（见 RuleFacts.Normalize）
         if (Processes is { } p && !p.Any(n => f.Running.Contains(RuleFacts.Normalize(n)))) return false;
         if (SleepBlockers is { } b)
@@ -78,6 +77,15 @@ internal sealed class CurtainRule
                 : b.Any(n => f.SleepBlockers.Contains(RuleFacts.Normalize(n)));
             if (!ok) return false;
         }
+        return true;
+    }
+
+    /// 只看不用采集就知道的条件（开着、空闲、时间段、电源），不看 f.Running 和 f.SleepBlockers。
+    /// 它不成立时 Matches 一定不成立，所以这条规则用不着枚举进程、跑 powercfg（见 RuleFacts.Needs）
+    public bool MatchesCheap(RuleFacts f)
+    {
+        if (!Enabled || !HasConditions) return false;
+        if (IdleMinutes is { } m && f.IdleSeconds < (double)(m * 60)) return false;
         if (TimeWindow is { } w && !w.Contains(f.Now)) return false;
         if (RequireACPower && !f.OnACPower) return false;
         return true;
@@ -153,6 +161,20 @@ internal sealed record RuleFacts(
     {
         var s = name.Trim().ToLowerInvariant();
         return s.EndsWith(".exe", StringComparison.Ordinal) ? s[..^4] : s;
+    }
+
+    /// 这些便宜的状态（空闲、时间、电源）下，还得不得采集进程列表、阻止睡眠的程序：
+    /// 只有便宜条件已经成立、又用到它们的规则才要。不要的那项传空集合，所有规则的 Matches 结果不变，边沿检测也就不变
+    public (bool Processes, bool SleepBlockers) Needs(IEnumerable<CurtainRule> rules)
+    {
+        bool processes = false, blockers = false;
+        foreach (var r in rules)
+        {
+            if (!r.MatchesCheap(this)) continue;
+            processes |= r.Processes != null;
+            blockers |= r.SleepBlockers != null;
+        }
+        return (processes, blockers);
     }
 }
 

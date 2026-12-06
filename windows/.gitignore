@@ -17,3 +17,5 @@ Tests/PhoneSelfTest/bin/
 Tests/PhoneSelfTest/obj/
 Tests/VersionOrderSelfTest/bin/
 Tests/VersionOrderSelfTest/obj/
+Tests/CacheSelfTest/bin/
+Tests/CacheSelfTest/obj/

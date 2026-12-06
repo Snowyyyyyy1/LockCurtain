@@ -1,6 +1,8 @@
 // CurtainBackground.cs —— 遮罩的背景：当前壁纸、模糊壁纸、纯黑，或者程序画的几张图（对应 Mac 版 CurtainBackground.swift）
 //
-// 程序画的图是静态的：每次显示遮罩时按屏幕的像素尺寸在后台线程画一张贴上去，不跑动画。
+// 程序画的图是静态的：按屏幕的像素尺寸在后台线程画一张贴上去，不跑动画。
+// 画好的按 (图, 宽, 高, 缩放比例) 存在 SharedCache 里（AcquireRendered）：再盖上、重建窗口时直接拿，不再画；
+// 启动时和换背景时先在后台画好（PrewarmRendered），第一次盖上也不用等。
 // 画法和参数照搬 Mac 版，随机数用 ArtKit.Rand（和 Mac 的 MechEye.rand 一样），同样尺寸的屏两边画出来一样。
 // 坐标按点（像素 ÷ 缩放比例）、y 向下，和 Mac 版一致。
 // Core Graphics 的滤色（screen）混合、柔光、四角压暗、两圆之间的径向渐变 GDI+ 都没有，这些按像素算（Pixels）；
@@ -80,6 +82,21 @@ internal static class CurtainBackgrounds
         }
         finally { small.UnlockBits(data); }
         return small;
+    }
+
+    /// 一块屏一份，再加换背景后还没扔的；整屏的图，4K 一张 33 MB，不多留
+    static readonly SharedCache<(CurtainBackground Background, int Width, int Height, float Scale), Bitmap> Rendered = new(capacity: 4);
+
+    /// 缓存里的程序画背景（租约，用完 Dispose 租约，图归缓存）；缓存里没有就在后台画。壁纸类和纯黑给 null
+    public static Task<Lease<Bitmap>?> AcquireRendered(this CurtainBackground b, int w, int h, float scale) =>
+        Rendered.Acquire((b, w, h, scale), () => b.Render(w, h, scale));
+
+    /// 在后台先画好这些尺寸（现在每块屏的）的 b，扔掉别的背景、别的尺寸还留着的图（没在用的）。壁纸类和纯黑只扔不画
+    public static void PrewarmRendered(this CurtainBackground b, IReadOnlyCollection<(int Width, int Height, float Scale)> sizes)
+    {
+        Rendered.Drop(k => k.Background != b || !sizes.Contains((k.Width, k.Height, k.Scale)));
+        if (b.UsesWallpaper() || b == CurtainBackground.Black) return;
+        foreach (var (w, h, scale) in sizes) _ = Rendered.Prewarm((b, w, h, scale), () => b.Render(w, h, scale));
     }
 
     /// 程序画的背景，w×h 像素，scale 是每点几个像素（DPI / 96）；壁纸类和纯黑返回 null

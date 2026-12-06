@@ -13,6 +13,9 @@
 // 画面从下到上：背景（CurtainBackground.cs：壁纸照系统的铺法，见 Wallpaper.cs；模糊壁纸拉伸铺满；
 // 程序画的图和屏一样大；纯黑什么也不画）→ 黑色压暗（壁纸 28%、模糊壁纸 35%，其余不压）→ 图案 → 两行文案。
 // 尺寸照搬 Mac 版的 pt，乘以这块屏的缩放比例（DPI / 96）。
+//
+// 背景图（模糊壁纸、程序画的图）归 SharedCache，几块屏、几次盖上共用；这里只拿着租约，关窗时还，不 Dispose 图。
+// 动画 30 帧；离开模式下光标 30 秒没动降到 8 帧（人不在，省电），光标一动回到 30 帧。
 
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -25,19 +28,28 @@ namespace LockCurtain;
 
 internal sealed class OverlayForm : Form
 {
-    /// 标题和提示在设置里改，建窗口时读一次，下次显示遮罩时生效
-    readonly string title = Settings.Current.CurtainTitle.Trim(), subtitle;
+    const int FrameMs = 33;             // 30 帧，和 Mac 版一样
+    const int IdleFrameMs = 125;        // 8 帧：离开模式下光标 IdleAfterMs 没动
+    const long IdleAfterMs = 30_000;
+
+    /// 标题和提示在设置里改，建窗口时读一次，下次显示遮罩时生效；提示在锁屏时会换（ShowSubtitle）
+    readonly string title = Settings.Current.CurtainTitle.Trim();
+    string subtitle;
     readonly bool stealth;
     readonly CurtainArt art;
     readonly CurtainBackground curtainBackground;
+    readonly CurtainMode mode;
     readonly bool animate;
-    readonly System.Windows.Forms.Timer frameTimer = new() { Interval = 33 };   // 30 帧，和 Mac 版一样
+    readonly System.Windows.Forms.Timer frameTimer = new() { Interval = FrameMs };
+    /// 光标最后停的位置、最后一次动的时刻（Environment.TickCount64），离开模式下降帧用
+    Point lastCursor;
+    long cursorMovedAt;
     /// 机械眼、魔瞳盯光标的状态，每块屏一个（MechEye.Stare）
     readonly MechEye.Stare stare = new();
     /// 还没读完时是 null，先画黑底
     WallpaperInfo? wallpaper;
-    /// 模糊壁纸（缩小过的）或程序画的背景，后台准备好之前是 null
-    Bitmap? backgroundImage;
+    /// 模糊壁纸（缩小过的）或程序画的背景的租约，后台准备好之前是 null。图归缓存，这里只还租约
+    Lease<Bitmap>? backgroundImage;
     /// 不动的部分画好存起来
     Bitmap? still;
     bool artFailureLogged;
@@ -56,6 +68,7 @@ internal sealed class OverlayForm : Form
         this.stealth = stealth;
         this.art = art;
         this.curtainBackground = curtainBackground;
+        this.mode = mode;
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual;
@@ -66,7 +79,11 @@ internal sealed class OverlayForm : Form
         // 系统关了「动画效果」时停在一帧；自定义图片和没有图案时不用动
         animate = art.Draw() != null
                   && (!Native.SystemParametersInfoW(Native.SPI_GETCLIENTAREAANIMATION, 0, out int on, 0) || on != 0);
-        frameTimer.Tick += (_, _) => Invalidate(Rectangle.Ceiling(EyeRect()));
+        frameTimer.Tick += (_, _) =>
+        {
+            if (mode == CurtainMode.Away) PaceFrames();
+            Invalidate(Rectangle.Ceiling(EyeRect()));
+        };
     }
 
     protected override bool ShowWithoutActivation => true;
@@ -96,7 +113,24 @@ internal sealed class OverlayForm : Form
     protected override void OnShown(EventArgs e)
     {
         base.OnShown(e);
+        lastCursor = System.Windows.Forms.Cursor.Position;
+        cursorMovedAt = Environment.TickCount64;
         if (animate) frameTimer.Start();
+    }
+
+    /// 离开模式：光标 IdleAfterMs 没动就降到 IdleFrameMs 一帧，一动（下一帧查到）马上回到 FrameMs。
+    /// 动画按时间算，降帧只是画得没那么连贯，动作的快慢不变
+    void PaceFrames()
+    {
+        var now = Environment.TickCount64;
+        var cursor = System.Windows.Forms.Cursor.Position;
+        if (cursor != lastCursor)
+        {
+            lastCursor = cursor;
+            cursorMovedAt = now;
+        }
+        var interval = now - cursorMovedAt > IdleAfterMs ? IdleFrameMs : FrameMs;
+        if (frameTimer.Interval != interval) frameTimer.Interval = interval;
     }
 
     protected override void OnFormClosed(FormClosedEventArgs e)
@@ -114,8 +148,8 @@ internal sealed class OverlayForm : Form
         Repaint();
     }
 
-    /// 模糊壁纸或程序画的背景在后台准备好后调用；窗口已经关了就把图扔掉
-    public void SetBackgroundImage(Bitmap image)
+    /// 模糊壁纸或程序画的背景准备好后调用（缓存里有时在建窗口的同一轮里就来了）；窗口已经关了就还掉租约
+    public void SetBackgroundImage(Lease<Bitmap> image)
     {
         if (IsDisposed)
         {
@@ -125,6 +159,15 @@ internal sealed class OverlayForm : Form
         backgroundImage?.Dispose();
         backgroundImage = image;
         Repaint();
+    }
+
+    /// 换掉图案下面那行提示，马上画出来（锁屏前给人看到按键起作用了）
+    public void ShowSubtitle(string text)
+    {
+        if (IsDisposed || subtitle == text) return;
+        subtitle = text;
+        Repaint();
+        Update();
     }
 
     void Repaint()
@@ -212,15 +255,14 @@ internal sealed class OverlayForm : Form
         g.Clear(Color.Black);
         if (curtainBackground == CurtainBackground.Wallpaper && wallpaper != null)
             PaintWallpaper(g, wallpaper, Display.Bounds, new Size(w, h));
-        else if (backgroundImage != null)
+        else if (backgroundImage?.Value is { } image)
         {
             // 程序画的图和屏一样大，原样贴上；模糊壁纸是 1/4 的小图，拉伸回整屏，边缘按镜像取样，不然四边会混进透明变暗
             g.InterpolationMode = InterpolationMode.HighQualityBilinear;
             g.PixelOffsetMode = PixelOffsetMode.HighQuality;
             using var edges = new ImageAttributes();
             edges.SetWrapMode(WrapMode.TileFlipXY);
-            g.DrawImage(backgroundImage, new Rectangle(0, 0, w, h), 0, 0, backgroundImage.Width, backgroundImage.Height,
-                        GraphicsUnit.Pixel, edges);
+            g.DrawImage(image, new Rectangle(0, 0, w, h), 0, 0, image.Width, image.Height, GraphicsUnit.Pixel, edges);
         }
         var dim = curtainBackground.Dim();
         if (dim > 0)
