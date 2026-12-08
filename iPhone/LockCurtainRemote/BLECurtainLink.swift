@@ -391,6 +391,11 @@ final class BLECurtainLink: NSObject, CurtainLink {
         send(data)
     }
 
+    func notifyLiftOnApproachEnabled() {
+        guard ready, mac != nil, snapshot.phase == .closed else { return }
+        requestPollNow()
+    }
+
     // MARK: - 配对
 
     /// 等 Mac 来连，走 CPace 握手：Mac 的 Tb 验过、Mac 验过我们的 Ta 并签了 PairAccepted，才存钥匙；

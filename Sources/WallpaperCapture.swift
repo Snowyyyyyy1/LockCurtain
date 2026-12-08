@@ -26,9 +26,10 @@ actor WallpaperStore {
     func retain(only ids: Set<CGDirectDisplayID>) { cache = cache.filter { ids.contains($0.key) } }
 
     /// 每次都重新抓（壁纸可能已更换），不重复并发；
-    /// 失败时退回上次的缓存，都没有返回 nil（调用方退回黑底）
-    func image(for id: CGDirectDisplayID, content: SCShareableContent?, scale: CGFloat) async -> CGImage? {
-        if let t = inflight[id] { return await t.value ?? cache[id] }
+    /// storeInCache=false 时（模糊壁纸按 1/4 分辨率直抓）不覆盖全分辨率缓存
+    func image(for id: CGDirectDisplayID, content: SCShareableContent?, scale: CGFloat,
+               storeInCache: Bool = true) async -> CGImage? {
+        if storeInCache, let t = inflight[id] { return await t.value ?? cache[id] }
 
         let task = Task<CGImage?, Never> { [weak self] in
             do {
@@ -36,17 +37,17 @@ actor WallpaperStore {
                 if let content { c = content }
                 else { c = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) }
                 let img = try await WallpaperCapture.shoot(content: c, displayID: id, scale: scale)
-                await self?.store(id, img)
+                if storeInCache { await self?.store(id, img) }
                 return img
             } catch {
                 NSLog("wallpaper fail display=%u: %@", id, String(describing: error))
                 return nil
             }
         }
-        inflight[id] = task
+        if storeInCache { inflight[id] = task }
         let img = await task.value
-        inflight[id] = nil
-        return img ?? cache[id]
+        if storeInCache { inflight[id] = nil }
+        return img ?? (storeInCache ? cache[id] : nil)
     }
 }
 
@@ -77,9 +78,9 @@ enum WallpaperCapture {
         let cfg = SCStreamConfiguration()
         cfg.showsCursor = false
         cfg.pixelFormat = 1111970369
-        cfg.width = Int(display.frame.width * scale)
-        cfg.height = Int(display.frame.height * scale)
-        cfg.scalesToFit = false
+        cfg.width = max(1, Int((display.frame.width * scale).rounded()))
+        cfg.height = max(1, Int((display.frame.height * scale).rounded()))
+        cfg.scalesToFit = true
 
         return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
     }
@@ -102,12 +103,13 @@ enum WallpaperCapture {
     }
 
     /// 异步抓所有屏幕（窗口列表只取一次，几块屏一起抓），返回 [displayID: CGImage]。
-    /// 顺便清掉已经拔掉的屏的缓存
+    /// scaleMultiplier=0.25 用于模糊壁纸，直接按 1/4 分辨率抓取，减少 16 倍像素传输与 IOSurface 占用
     @MainActor
-    static func prewarm(screens: [NSScreen]) async -> [CGDirectDisplayID: CGImage] {
+    static func prewarm(screens: [NSScreen], scaleMultiplier: CGFloat = 1,
+                        storeInCache: Bool = true) async -> [CGDirectDisplayID: CGImage] {
         var out: [CGDirectDisplayID: CGImage] = [:]
-        let targets = screens.map { ($0.displayID, $0.backingScaleFactor) }
-        await WallpaperStore.shared.retain(only: Set(targets.map(\.0)))
+        let targets = screens.map { ($0.displayID, $0.backingScaleFactor * scaleMultiplier) }
+        if storeInCache { await WallpaperStore.shared.retain(only: Set(targets.map(\.0))) }
         guard !targets.isEmpty else { return out }
 
         let content: SCShareableContent
@@ -120,7 +122,7 @@ enum WallpaperCapture {
 
         await withTaskGroup(of: (CGDirectDisplayID, CGImage?).self) { group in
             for (id, scale) in targets {
-                group.addTask { (id, await WallpaperStore.shared.image(for: id, content: content, scale: scale)) }
+                group.addTask { (id, await WallpaperStore.shared.image(for: id, content: content, scale: scale, storeInCache: storeInCache)) }
             }
             for await (id, img) in group {
                 guard let img else { continue }

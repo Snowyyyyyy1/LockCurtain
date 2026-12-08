@@ -606,6 +606,7 @@ final class AppModel {
     func setLiftOnApproach(_ isOn: Bool) {
         LiftSetting.isOn = isOn
         liftOnApproach = isOn
+        if isOn, !demoMode { link.notifyLiftOnApproachEnabled() }
     }
 
     func setLiftNeedsFaceID(_ isOn: Bool) {

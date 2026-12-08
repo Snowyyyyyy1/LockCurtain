@@ -36,10 +36,12 @@ enum CurtainBackground: String, CaseIterable, Identifiable {
         }
     }
 
-    /// 把抓到的壁纸处理成这个背景要的样子。模糊壁纸先缩到 1/4 再模糊，图层会放大回屏幕尺寸
-    func prepare(_ wallpaper: CGImage) -> CGImage {
+    /// 把抓到的壁纸处理成这个背景要的样子。downscale=true 时先缩到 1/4 再模糊；
+    /// 已按 1/4 分辨率抓图时传 downscale=false 直接模糊，省掉 16 倍像素传输和显存
+    func prepare(_ wallpaper: CGImage, downscale: Bool = true) -> CGImage {
         guard self == .blurred else { return wallpaper }
-        let small = CIImage(cgImage: wallpaper).transformed(by: CGAffineTransform(scaleX: 0.25, y: 0.25))
+        let base = CIImage(cgImage: wallpaper)
+        let small = downscale ? base.transformed(by: CGAffineTransform(scaleX: 0.25, y: 0.25)) : base
         let soft = small.clampedToExtent()
             .applyingGaussianBlur(sigma: 24)
             .applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 1.15])
@@ -97,7 +99,7 @@ final class CurtainBackgroundCache: @unchecked Sendable {
 
     private struct Prepared {
         let background: CurtainBackground
-        let source: CGImage
+        var source: CGImage?
         let image: CGImage
     }
 
@@ -134,9 +136,10 @@ final class CurtainBackgroundCache: @unchecked Sendable {
     }
 
     /// 壁纸类：同一张原图处理过就直接给，否则处理（模糊）后记下来。别在主线程调
-    func prepare(_ background: CurtainBackground, _ source: CGImage, for displayID: CGDirectDisplayID) -> CGImage {
+    func prepare(_ background: CurtainBackground, _ source: CGImage, for displayID: CGDirectDisplayID,
+                 downscale: Bool = true) -> CGImage {
         if let p = lock.withLock({ prepared[displayID] }), p.background == background, p.source === source { return p.image }
-        let img = background.prepare(source)
+        let img = background.prepare(source, downscale: downscale)
         lock.withLock {
             if (current == nil || current == background)
                 && (allowedDisplayIDs == nil || allowedDisplayIDs!.contains(displayID)) {
@@ -146,7 +149,14 @@ final class CurtainBackgroundCache: @unchecked Sendable {
         return img
     }
 
-    /// 只留这个背景、这些屏的：换了背景或拔掉的屏不再占内存
+    /// 撤下幕布后清掉模糊缓存里对原始全分辨率壁纸的强引用，只留缩小的模糊成图供下次第 0 帧直出
+    func dropPreparedSources() {
+        lock.withLock {
+            for id in prepared.keys {
+                prepared[id]?.source = nil
+            }
+        }
+    }
     func retain(_ background: CurtainBackground, screens: [Screen]) {
         let keys = Set(screens.map { RenderKey(background, $0.size, $0.scale) })
         let ids = Set(screens.map(\.displayID))

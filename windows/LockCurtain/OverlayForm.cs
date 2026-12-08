@@ -31,6 +31,7 @@ internal sealed class OverlayForm : Form
     const int FrameMs = 33;             // 30 帧，和 Mac 版一样
     const int IdleFrameMs = 125;        // 8 帧：离开模式下光标 IdleAfterMs 没动
     const long IdleAfterMs = 30_000;
+    const long SleepAfterMs = 120_000;  // 0 帧：离开模式下光标 2 分钟没动停表，光标一动由 Guard 唤醒
 
     /// 标题和提示在设置里改，建窗口时读一次，下次显示遮罩时生效；提示在锁屏时会换（ShowSubtitle）
     readonly string title = Settings.Current.CurtainTitle.Trim();
@@ -118,8 +119,7 @@ internal sealed class OverlayForm : Form
         if (animate) frameTimer.Start();
     }
 
-    /// 离开模式：光标 IdleAfterMs 没动就降到 IdleFrameMs 一帧，一动（下一帧查到）马上回到 FrameMs。
-    /// 动画按时间算，降帧只是画得没那么连贯，动作的快慢不变
+    /// 离开模式：光标 IdleAfterMs 没动降到 IdleFrameMs，SleepAfterMs 没动停表（0 帧），一动马上回到 FrameMs。
     void PaceFrames()
     {
         var now = Environment.TickCount64;
@@ -129,8 +129,27 @@ internal sealed class OverlayForm : Form
             lastCursor = cursor;
             cursorMovedAt = now;
         }
-        var interval = now - cursorMovedAt > IdleAfterMs ? IdleFrameMs : FrameMs;
+        var elapsed = now - cursorMovedAt;
+        if (elapsed > SleepAfterMs)
+        {
+            frameTimer.Stop();
+            return;
+        }
+        var interval = elapsed > IdleAfterMs ? IdleFrameMs : FrameMs;
         if (frameTimer.Interval != interval) frameTimer.Interval = interval;
+    }
+
+    /// Guard 每秒调一次：若离开模式已经停表且光标动了，立刻恢复 30 帧
+    public void WakeIfCursorMoved()
+    {
+        if (!animate || mode != CurtainMode.Away || frameTimer.Enabled) return;
+        var cursor = System.Windows.Forms.Cursor.Position;
+        if (cursor == lastCursor) return;
+        lastCursor = cursor;
+        cursorMovedAt = Environment.TickCount64;
+        frameTimer.Interval = FrameMs;
+        frameTimer.Start();
+        Invalidate(Rectangle.Ceiling(EyeRect()));
     }
 
     protected override void OnFormClosed(FormClosedEventArgs e)

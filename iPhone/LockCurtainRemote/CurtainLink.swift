@@ -199,6 +199,13 @@ protocol CurtainLink: AnyObject {
     /// 保持唤醒：发签名命令 awake:…，等电脑签收（不要面容）。true = 电脑签名收下了；
     /// 新的状态随后由电脑的 KeepAwakeState 报回来，界面只照那个显示。
     func setKeepAwake(_ choice: KeepAwakeChoice) async -> Bool
+
+    /// 用户在设置里把「走近撤下」重新打开时通知链路：若幕布盖着且蓝牙连着，立刻催一次 Poll 让电脑恢复自动轮询
+    func notifyLiftOnApproachEnabled()
+}
+
+extension CurtainLink {
+    func notifyLiftOnApproachEnabled() {}
 }
 
 #if DEBUG

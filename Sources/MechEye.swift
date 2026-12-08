@@ -259,18 +259,42 @@ enum MechEye {
         }
     }
 
-    /// 棘轮齿圈：48 齿，一格一格转
-    static func drawGear(_ g: inout GraphicsContext, angle: Double) {
-        g.fill(ring(92, 80), with: .color(rgb(0x2A2E35)), style: FillStyle(eoFill: true))
+    /// 预构 0° 时的 48 齿和虹膜放射线路径：每帧只旋转，不再跑 300+ 次三角函数重建 Path
+    private static let gearTeethPath: Path = {
         var teeth = Path()
         for k in 0..<48 {
-            let a = angle + Double(k) * 7.5
+            let a = Double(k) * 7.5
             teeth.move(to: polar(84, a - 2.2))
             teeth.addLine(to: polar(90.5, a - 1.3))
             teeth.addLine(to: polar(90.5, a + 1.3))
             teeth.addLine(to: polar(84, a + 2.2))
             teeth.closeSubpath()
         }
+        return teeth
+    }()
+
+    private static let irisCoarsePath: Path = {
+        var p = Path()
+        for k in 0..<36 {
+            let a = Double(k) * 10
+            p.move(to: polar(40, a)); p.addLine(to: polar(58, a))
+        }
+        return p
+    }()
+
+    private static let irisFinePath: Path = {
+        var p = Path()
+        for k in 0..<24 {
+            let a = Double(k) * 15 + 5
+            p.move(to: polar(40, a)); p.addLine(to: polar(50, a))
+        }
+        return p
+    }()
+
+    /// 棘轮齿圈：48 齿，一格一格转
+    static func drawGear(_ g: inout GraphicsContext, angle: Double) {
+        g.fill(ring(92, 80), with: .color(rgb(0x2A2E35)), style: FillStyle(eoFill: true))
+        let teeth = gearTeethPath.applying(CGAffineTransform(rotationAngle: angle * .pi / 180))
         g.fill(teeth, with: .linearGradient(Gradient(colors: [rgb(0x7A808B), rgb(0x3C4049)]),
                                             startPoint: CGPoint(x: -90, y: -90), endPoint: CGPoint(x: 90, y: 90)))
         g.stroke(circle(84), with: .color(.black.opacity(0.5)), lineWidth: 0.8)
@@ -316,17 +340,12 @@ enum MechEye {
         g.stroke(circle(60.5), with: .color(rgb(0xFF9A4A, 0.35)), lineWidth: 2)
         g.fill(circle(59), with: .radialGradient(Gradient(colors: [rgb(0xD81F12), rgb(0xFF7A1A), rgb(0xFF9B3D), rgb(0xC0140C)]),
                                                  center: .zero, startRadius: 34, endRadius: 59))
-        var coarse = Path(), fine = Path()
-        for k in 0..<36 {
-            let a = angle + Double(k) * 10
-            coarse.move(to: polar(40, a)); coarse.addLine(to: polar(58, a))
-        }
-        for k in 0..<24 {
-            let a = -angle * 0.5 + Double(k) * 15 + 5
-            fine.move(to: polar(40, a)); fine.addLine(to: polar(50, a))
-        }
-        g.stroke(coarse, with: .color(.black.opacity(0.32)), lineWidth: 1.1)
-        g.stroke(fine, with: .color(rgb(0x7A0A05, 0.45)), lineWidth: 0.6)
+        var coarseG = g
+        coarseG.rotate(by: .degrees(angle))
+        coarseG.stroke(irisCoarsePath, with: .color(.black.opacity(0.32)), lineWidth: 1.1)
+        var fineG = g
+        fineG.rotate(by: .degrees(-angle * 0.5))
+        fineG.stroke(irisFinePath, with: .color(rgb(0x7A0A05, 0.45)), lineWidth: 0.6)
         g.stroke(circle(59), with: .color(.black.opacity(0.6)), lineWidth: 1.6)
     }
 

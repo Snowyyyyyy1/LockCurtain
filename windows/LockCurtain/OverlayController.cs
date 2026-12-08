@@ -267,6 +267,7 @@ internal sealed class OverlayController
         // 开始菜单、通知等系统界面在更高的层带里，普通程序盖不过，它们能露在遮罩上面
         foreach (var f in forms)
         {
+            f.WakeIfCursorMoved();
             var above = f.EnsureTopmost();
             if (above != null && above != lastAbove) Log.Write($"guardTopmost: {above} 压住遮罩，重新置顶");
             if (above != null) lastAbove = above;

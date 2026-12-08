@@ -9,6 +9,7 @@
 // 新加一种图案：在 CurtainArt 里加一个 case，补上 title / size / offsetY / layeredDraw（有不动的层再补 staticBack / staticFront）。
 
 import AppKit
+import Combine
 import OpenDirectory
 import SwiftUI
 
@@ -171,11 +172,22 @@ enum ArtLayerCache {
     }
 }
 
-/// 离开模式下光标多久没动算「没人看」，降到多少帧
+/// 离开模式下光标静止分档：30 秒降到 8 帧，2 分钟彻底停帧（0 FPS），光标一动由 CurtainActivity 即时唤醒
 private enum IdleThrottle {
     static let after: TimeInterval = 30
+    static let sleepAfter: TimeInterval = 120
     static let activeFPS = 30.0
     static let idleFPS = 8.0
+}
+
+/// 遮罩共享的活跃信号：CurtainInputFilter 收到真人鼠标移动时唤醒已停帧的图案，无需轮询定时器
+@MainActor
+final class CurtainActivity: ObservableObject {
+    @Published private(set) var wakeToken: UInt64 = 0
+
+    func wake() {
+        wakeToken &+= 1
+    }
 }
 
 /// 光标最后一次动的时刻。在 Canvas 里每帧更新，引用类型，改它不触发重画
@@ -190,6 +202,11 @@ private final class CursorIdle {
         lastMove = t
         return true
     }
+
+    func markActive(at t: Double = Date.timeIntervalSinceReferenceDate) {
+        lastMove = t
+        cursor = NSEvent.mouseLocation
+    }
 }
 
 struct CurtainArtView: View {
@@ -200,41 +217,62 @@ struct CurtainArtView: View {
     var center: CGPoint?
     /// 这块屏被离开模式调到 0 亮度：看不见，停在一帧
     var dimmed = false
-    /// 离开模式：光标 30 秒没动降到每秒 8 帧
+    /// 离开模式：光标 30 秒没动降到每秒 8 帧，2 分钟停到 0 帧
     var isAway = false
+    /// 真人鼠标移动时由 OverlayController 唤醒已停帧的图案
+    var activity: CurtainActivity? = nil
     @State private var stare = MechEye.Stare()
     @State private var idle = CursorIdle()
     @State private var slow = false
+    @State private var sleeping = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.displayScale) private var displayScale
 
     var body: some View {
-        if let draw = art.layeredDraw {
-            // 30 帧够看出动作；遮罩可能挂几个小时，没必要跑满刷新率。系统开了「减弱动态效果」就停在一帧
-            let paused = !animated || reduceMotion || dimmed
-            let fps = slow ? IdleThrottle.idleFPS : IdleThrottle.activeFPS
-            TimelineView(.animation(minimumInterval: 1 / fps, paused: paused)) { tl in
-                let t = tl.date.timeIntervalSinceReferenceDate
-                Canvas { g, size in
-                    let layers = ArtLayerCache.layers(art, size: size, scale: displayScale)
-                    // 遮罩吞掉鼠标移动，但光标照样动（系统画的），每帧读一次光标位置就够，不用新权限
-                    let cursor = NSEvent.mouseLocation
-                    if !paused, art.stares, let center { stare.feed(t, cursor: cursor, eye: center) }
-                    if !paused, isAway { throttle(t, cursor: cursor) }
-                    draw(&g, size, paused ? art.stillTime(t) : t, paused ? nil : stare, layers)
+        Group {
+            if let draw = art.layeredDraw {
+                // 30 帧够看出动作；遮罩可能挂几个小时，没人看时降帧并停帧。系统开了「减弱动态效果」就停在一帧
+                let paused = !animated || reduceMotion || dimmed || sleeping
+                let fps = slow ? IdleThrottle.idleFPS : IdleThrottle.activeFPS
+                TimelineView(.animation(minimumInterval: 1 / fps, paused: paused)) { tl in
+                    let t = tl.date.timeIntervalSinceReferenceDate
+                    Canvas { g, size in
+                        let layers = ArtLayerCache.layers(art, size: size, scale: displayScale)
+                        // 遮罩吞掉鼠标移动，但光标照样动（系统画的），每帧读一次光标位置就够，不用新权限
+                        let cursor = NSEvent.mouseLocation
+                        if !paused, art.stares, let center { stare.feed(t, cursor: cursor, eye: center) }
+                        if !paused, isAway { throttle(t, cursor: cursor) }
+                        draw(&g, size, paused ? art.stillTime(t) : t, paused ? nil : stare, layers)
+                    }
                 }
+            } else if art == .custom {
+                CustomImageArt()
             }
-        } else if art == .custom {
-            CustomImageArt()
+        }
+        .onReceive(activity?.$wakeToken.dropFirst().eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()) { _ in
+            guard isAway else { return }
+            idle.markActive()
+            if sleeping { sleeping = false }
+            if slow { slow = false }
         }
     }
 
-    /// 画的时候不能改 @State，换帧率放到下一轮主线程
+    /// 画的时候不能改 @State，换帧率或停帧放到下一轮主线程；提交前复核唤醒序号，防止与鼠标唤醒竞态
     private func throttle(_ t: Double, cursor: CGPoint) {
         let moved = idle.feed(t, cursor: cursor)
-        let wantSlow = !moved && t - idle.lastMove > IdleThrottle.after
-        guard wantSlow != slow else { return }
-        DispatchQueue.main.async { slow = wantSlow }
+        let elapsed = moved ? 0 : t - idle.lastMove
+        let wantSleep = activity != nil && elapsed > IdleThrottle.sleepAfter
+        let wantSlow = !wantSleep && elapsed > IdleThrottle.after
+        guard wantSleep != sleeping || wantSlow != slow else { return }
+        let token = activity?.wakeToken ?? 0
+        DispatchQueue.main.async {
+            guard (activity?.wakeToken ?? 0) == token else { return }
+            let nowElapsed = Date.timeIntervalSinceReferenceDate - idle.lastMove
+            let stillSleep = activity != nil && nowElapsed > IdleThrottle.sleepAfter
+            let stillSlow = !stillSleep && nowElapsed > IdleThrottle.after
+            sleeping = stillSleep
+            slow = stillSlow
+        }
     }
 }
 

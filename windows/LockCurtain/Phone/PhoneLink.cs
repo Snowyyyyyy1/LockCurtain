@@ -209,6 +209,12 @@ internal sealed class PhoneLink
         public bool ViaKnown;
         /// 上一次记进 LiftGate 的广播包时间，防止同一批旧广播被重复算成多个 RSSI 样本
         public DateTime LastSampledAdvertAt;
+        /// 手机本次盖幕布期间报过「走近撤下关闭（Off）」：不读 RSSI，仅每 120 秒轻探一次兼容老版本手机
+        public bool AutoLiftOff;
+        public DateTime LastOffProbeAt;
+        /// 收到 lift-poll 但新鲜 RSSI 样本不足 3 个：等新广播凑齐 3 个样本再发 Poll（最多等 1.5 秒）
+        public bool PendingManualPoll;
+        public int ManualPollGen;
         public string Name => FormatAddress(Address);
         public int MaxChunk => Link?.MaxChunk ?? 20;
     }
@@ -642,6 +648,10 @@ internal sealed class PhoneLink
         gateway.ReportCurtain(closed);
         foreach (var peer in peers.Values)
         {
+            peer.AutoLiftOff = false;
+            peer.LastOffProbeAt = DateTime.MinValue;
+            peer.PendingManualPoll = false;
+            peer.ManualPollGen++;
             if (peer.PhoneID is { } id && authority.StateMessage(closed, id) is { } m) Send(m, peer);
             // 幕布撤着时不取样本；盖上这一刻先取一个，撤下要的 3 个样本早 2 秒攒够
             if (closed && peer.Subscribed && !peer.Closed) SampleRssi(peer, now);
@@ -809,6 +819,21 @@ internal sealed class PhoneLink
         if (adverts.Count > 64)
             foreach (var stale in adverts.Where(kv => kv.Value.Count == 0 || at - kv.Value[^1].At > TimeSpan.FromSeconds(30)).Select(kv => kv.Key).ToList())
                 adverts.Remove(stale);
+
+        // 正在等 lift-poll 凑齐 3 个新鲜 RSSI 样本：每到一条新广播就记一条，凑齐立刻发 Poll
+        if (curtainClosed && rssi < 0 && peers.TryGetValue(address, out var waiting)
+            && waiting.PendingManualPoll && !waiting.Closed && waiting.PhoneID is { } waitId && at > waiting.LastSampledAdvertAt)
+        {
+            waiting.LastSampledAdvertAt = at;
+            var gate = Gate(waitId);
+            gate.RecordRSSI(rssi, at);
+            if (gate.RssiMedian(at).Median != null)
+            {
+                waiting.PendingManualPoll = false;
+                waiting.ManualPollGen++;
+                Poll(waiting, immediate: true);
+            }
+        }
 
         // 认出来的手机自己的溢出区位图：和以前学的取交集（只留每次都在的位），以后只连位图对得上的
         if (overflow != null && peers.TryGetValue(address, out var known) && known.PhoneID != null && known.Subscribed)
@@ -1351,15 +1376,28 @@ internal sealed class PhoneLink
         else if (!anyConnected && tick.Enabled) tick.Stop();
     }
 
+    static readonly TimeSpan AutoLiftOffProbeInterval = TimeSpan.FromSeconds(120);
+
     void Tick()
     {
         uiStep = "Tick";
         var now = DateTime.UtcNow;
         foreach (var peer in peers.Values.Where(p => p.Subscribed && !p.Closed).ToList())
         {
-            // RSSI 只给撤下幕布用，幕布撤着时不取
-            if (curtainClosed) SampleRssi(peer, now);
-            Poll(peer);
+            // 「走近撤下」开着时每 2 秒采样+问询；报过关闭后不采 RSSI，仅每 120 秒轻探一次兼容老手机
+            if (curtainClosed)
+            {
+                if (!peer.AutoLiftOff)
+                {
+                    SampleRssi(peer, now);
+                    Poll(peer);
+                }
+                else if (now - peer.LastOffProbeAt >= AutoLiftOffProbeInterval)
+                {
+                    peer.LastOffProbeAt = now;
+                    Poll(peer);
+                }
+            }
             if (peer.PhoneID is { } id) NoteSeen(id, now, force: false);
         }
     }
@@ -1627,11 +1665,37 @@ internal sealed class PhoneLink
                 if (OnCommand is { } run) _ = run("away");
                 break;
             case "lift-poll":
-                // 只会从蓝牙来（NetworkPolicy 不放行）。幕布撤着时 Poll 自己就不发
+                // 只会从蓝牙来（NetworkPolicy 不放行）。先把还没入队的近期新广播补进 LiftGate；
+                // 样本已满 3 个立刻发 Poll，否则等 OnAdvertisement 凑齐（最多等 1.5 秒兜底）
                 if (!curtainClosed) break;
-                PhoneLog.Write($"lift: lift-poll from {Who(phoneID)}: rssi sample + poll now");
-                SampleRssi(peer, DateTime.UtcNow);
-                Poll(peer, immediate: true);
+                var now = DateTime.UtcNow;
+                var gate = Gate(phoneID);
+                if (adverts.TryGetValue(peer.Address, out var list))
+                {
+                    foreach (var a in list.Where(x => x.At > peer.LastSampledAdvertAt && now - x.At <= RssiWindow && x.Rssi < 0).OrderBy(x => x.At))
+                    {
+                        peer.LastSampledAdvertAt = a.At;
+                        gate.RecordRSSI(a.Rssi, a.At);
+                    }
+                }
+                PhoneLog.Write($"lift: lift-poll from {Who(phoneID)}");
+                if (gate.RssiMedian(now).Median != null)
+                {
+                    peer.PendingManualPoll = false;
+                    peer.ManualPollGen++;
+                    Poll(peer, immediate: true);
+                }
+                else
+                {
+                    peer.PendingManualPoll = true;
+                    var gen = ++peer.ManualPollGen;
+                    _ = Task.Delay(1500).ContinueWith(_ => ui.Post(_ =>
+                    {
+                        if (!curtainClosed || peer.Closed || !peer.PendingManualPoll || peer.ManualPollGen != gen) return;
+                        peer.PendingManualPoll = false;
+                        Poll(peer, immediate: true);
+                    }, null));
+                }
                 break;
             case var other when other.Length > 0:
                 // Mac 把别的命令也交给命令通道；这里只认手机真会发的 away，别的不执行
@@ -1667,6 +1731,26 @@ internal sealed class PhoneLink
                 PhoneLog.Write($"lift: presence from {Who(id)}: {word}, nonce {Short(answer.Nonce)}, counter {answer.Counter}, {rssiText}");
             decision = gate.Presence(answer.Status, answer.Nonce, now);
             if (!wasArmed && gate.EdgeArmed) PhoneLog.Write($"lift: edge armed for {Who(id)} (locked seen after cover)");
+            // 只对本次盖幕布新鲜 nonce 的回答更新开关状态，避免上一次的迟到包误停当前轮询
+            var freshForThisCover = decision.Why is not (Refusal.NotCovered or Refusal.UnknownNonce or Refusal.StaleNonce);
+            if (freshForThisCover)
+            {
+                if (answer.Status == PresenceStatus.Off)
+                {
+                    peer.LastOffProbeAt = now;
+                    if (!peer.AutoLiftOff)
+                    {
+                        peer.AutoLiftOff = true;
+                        PhoneLog.Write($"lift: auto-lift off on {Who(id)}; switching to 120s probe without RSSI");
+                    }
+                }
+                else if (peer.AutoLiftOff)
+                {
+                    peer.AutoLiftOff = false;
+                    peer.LastOffProbeAt = DateTime.MinValue;
+                    PhoneLog.Write($"lift: auto-lift re-enabled on {Who(id)}; resuming 2s poll & RSSI");
+                }
+            }
         }
         else
         {

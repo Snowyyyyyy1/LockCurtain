@@ -34,6 +34,8 @@ final class CurtainInputFilter {
     private var source: CFRunLoopSource?
     private var onPhysical: (() -> Void)?
     private var onSynthetic: ((pid_t, String) -> Void)?
+    private var onHumanMove: (() -> Void)?
+    private var lastMoveNotify: TimeInterval = 0
     /// 解锁面板开着时由 OverlayController 设置：返回 true 的真人输入放行（落到面板上），既不吞也不触发 onPhysical
     var passHuman: ((CGEventType, CGEvent) -> Bool)?
 
@@ -43,6 +45,9 @@ final class CurtainInputFilter {
     /// 只有这些真输入触发 onPhysical；其余（抬起、移动、拖动、手势、数位板）只吞
     static let triggerTypes: Set<UInt32> = Set([CGEventType.keyDown, .flagsChanged, .leftMouseDown,
                                                 .rightMouseDown, .otherMouseDown, .scrollWheel].map(\.rawValue))
+    /// 光标移动类事件：唤醒休眠中的图案动画（节流后通知）
+    static let moveTypes: Set<UInt32> = Set([CGEventType.mouseMoved, .leftMouseDragged,
+                                             .rightMouseDragged, .otherMouseDragged].map(\.rawValue))
 
     /// 路径里出现这些片段的进程视为 agent，输入放行
     static let agentPathHints = ["CuaDriver", "Cua Spaces", "cua-driver", "cua-spacesd"]
@@ -87,10 +92,13 @@ final class CurtainInputFilter {
 
     // MARK: - 生命周期
     func start(onPhysical: @escaping () -> Void,
-               onSynthetic: ((pid_t, String) -> Void)? = nil) {
+               onSynthetic: ((pid_t, String) -> Void)? = nil,
+               onHumanMove: (() -> Void)? = nil) {
         guard tap == nil else { return }
         self.onPhysical = onPhysical
         self.onSynthetic = onSynthetic
+        self.onHumanMove = onHumanMove
+        lastMoveNotify = 0
         cachedExempt = Self.loadExemptPIDs()
         cacheTime = Date()
 
@@ -125,7 +133,15 @@ final class CurtainInputFilter {
             }
 
             if let pass = me.passHuman, pass(type, event) { return Unmanaged.passUnretained(event) }
-            if CurtainInputFilter.triggerTypes.contains(type.rawValue) { me.onPhysical?() }
+            if CurtainInputFilter.triggerTypes.contains(type.rawValue) {
+                me.onPhysical?()
+            } else if CurtainInputFilter.moveTypes.contains(type.rawValue), let onMove = me.onHumanMove {
+                let now = ProcessInfo.processInfo.systemUptime
+                if now - me.lastMoveNotify >= 0.4 {
+                    me.lastMoveNotify = now
+                    onMove()
+                }
+            }
             return nil                                  // 真人输入：吞掉
         }
 
@@ -149,7 +165,7 @@ final class CurtainInputFilter {
         if let t = tap { CGEvent.tapEnable(tap: t, enable: false) }
         if let s = source { CFRunLoopRemoveSource(CFRunLoopGetMain(), s, .commonModes) }
         tap = nil; source = nil
-        onPhysical = nil; onSynthetic = nil
+        onPhysical = nil; onSynthetic = nil; onHumanMove = nil
         passHuman = nil
     }
 

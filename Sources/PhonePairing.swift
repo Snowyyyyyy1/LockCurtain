@@ -237,6 +237,10 @@ final class PhonePairing: NSObject, ObservableObject {
         /// 收到 lift-poll 但新鲜 RSSI 样本还不够 3 个：快采够了再发 Poll，免得刚盖上就误报太远
         var pendingManualPoll = false
         var manualPollDeadline: DispatchWorkItem?
+        /// 这台手机在本次盖幕布期间报过「走近撤下关闭（off）」：停掉 2 秒 RSSI 与高频问询，
+        /// 仅每 120 秒轻探一次兼容老版本手机；新版手机切回开关或点「现在撤下」走 lift-poll 立刻生效
+        var autoLiftOff = false
+        var lastOffProbeAt = Date.distantPast
         init(_ peripheral: CBPeripheral) { self.peripheral = peripheral }
     }
     private var peers: [UUID: Peer] = [:] { didSet { refreshPhones() } }
@@ -418,14 +422,20 @@ final class PhonePairing: NSObject, ObservableObject {
                 send(message, to: peer)
             }
         }
-        // 盖上时马上读一次、问一次（排在状态消息后面），再按 2 秒一轮；打开时停表并清掉未完成的手动问询
+        // 盖上时重置 autoLiftOff，马上读一次、问一次（排在状态消息后面），再按 2 秒一轮；打开时停表并清掉未完成的手动问询
         if closed {
-            for peer in peers.values where peer.peripheral.state == .connected {
-                peer.peripheral.readRSSI()
-                poll(peer, behindPendingWrites: true)
+            for peer in peers.values {
+                peer.autoLiftOff = false
+                peer.lastOffProbeAt = .distantPast
+                if peer.peripheral.state == .connected {
+                    peer.peripheral.readRSSI()
+                    poll(peer, behindPendingWrites: true)
+                }
             }
         } else {
             for peer in peers.values {
+                peer.autoLiftOff = false
+                peer.lastOffProbeAt = .distantPast
                 peer.pendingManualPoll = false
                 peer.manualPollDeadline?.cancel()
                 peer.manualPollDeadline = nil
@@ -699,20 +709,34 @@ final class PhonePairing: NSObject, ObservableObject {
         central?.cancelPeripheralConnection(peer.peripheral)
     }
 
-    /// 只在幕布盖着、有手机连着时转：RSSI 和问询都只为撤下服务
+    /// 只在幕布盖着且有手机连着时转：
+    /// - 「走近撤下」开着的手机：每 2 秒读 RSSI + 发 Poll；
+    /// - 报过关闭（off）的手机：不读 RSSI，仅每 120 秒发一次轻探 Poll（60x 降频，兼顾老版本 iPhone 切回开关）
+    private static let autoLiftOffProbeInterval: TimeInterval = 120
+
     private func updateRSSITimer() {
-        let needed = curtainClosed && peers.values.contains { $0.peripheral.state == .connected }
-        if needed, rssiTimer == nil {
-            rssiTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-                guard let self else { return }
-                for peer in self.peers.values where peer.peripheral.state == .connected {
+        let connected = peers.values.filter { $0.peripheral.state == .connected }
+        guard curtainClosed, !connected.isEmpty else {
+            rssiTimer?.invalidate()
+            rssiTimer = nil
+            return
+        }
+        let anyActive = connected.contains { !$0.autoLiftOff }
+        let desiredInterval: TimeInterval = anyActive ? 2 : Self.autoLiftOffProbeInterval
+        if let existing = rssiTimer, abs(existing.timeInterval - desiredInterval) < 0.1 { return }
+        rssiTimer?.invalidate()
+        rssiTimer = Timer.scheduledTimer(withTimeInterval: desiredInterval, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            let now = Date()
+            for peer in self.peers.values where peer.peripheral.state == .connected {
+                if !peer.autoLiftOff {
                     peer.peripheral.readRSSI()
+                    self.poll(peer)
+                } else if now.timeIntervalSince(peer.lastOffProbeAt) >= Self.autoLiftOffProbeInterval - 1 {
+                    peer.lastOffProbeAt = now
                     self.poll(peer)
                 }
             }
-        } else if !needed {
-            rssiTimer?.invalidate()
-            rssiTimer = nil
         }
     }
 
@@ -933,6 +957,29 @@ final class PhonePairing: NSObject, ObservableObject {
             decision = gate.presence(status, nonce: answer.nonce, at: now)
             if !wasArmed && gate.edgeArmed {
                 Self.log("lift: edge armed for \(id.uuidString) (locked seen after cover)")
+            }
+            // 只对本次盖幕布新鲜 nonce 的回答更新开关状态，避免上一次的迟到包误停当前轮询
+            let freshForThisCover: Bool
+            switch decision {
+            case .refuse(.notCovered), .refuse(.unknownNonce), .refuse(.staleNonce):
+                freshForThisCover = false
+            default:
+                freshForThisCover = true
+            }
+            if freshForThisCover {
+                if status == .off {
+                    peer.lastOffProbeAt = now
+                    if !peer.autoLiftOff {
+                        peer.autoLiftOff = true
+                        Self.log("lift: auto-lift off on \(id.uuidString); switching to 120s probe without RSSI")
+                        updateRSSITimer()
+                    }
+                } else if peer.autoLiftOff {
+                    peer.autoLiftOff = false
+                    peer.lastOffProbeAt = .distantPast
+                    Self.log("lift: auto-lift re-enabled on \(id.uuidString); resuming 2s poll & RSSI")
+                    updateRSSITimer()
+                }
             }
         case .liftNow:
             Self.log("lift: lift-now request from \(id.uuidString), nonce \(Self.short(answer.nonce)), counter \(answer.counter), \(rssiText)")

@@ -64,10 +64,14 @@ final class OverlayController {
 
     // 退出路径：只认真人输入
     private let inputFilter = CurtainInputFilter()
+    /// 遮罩期间的活跃信号：鼠标一动即唤醒已停帧（0 FPS）的图案
+    private let artActivity = CurtainActivity()
     /// 合成输入每个来源进程上次写日志的时间（systemUptime）：鼠标移动每秒上百次，逐条写会刷屏
     private var syntheticLoggedAt: [pid_t: TimeInterval] = [:]
     private static let syntheticLogInterval: TimeInterval = 30
     private var watchdog: Task<Void, Never>?
+    /// 前台 app 切换时复查一次层级（配合 SkyLightSpace 省去每秒调 CGWindowListCopyWindowInfo）
+    private var activateObserver: NSObjectProtocol?
 
     /// stealth：对任何抓屏工具隐形（sharingType = .none，见 buildWindow）
     private let stealthEnabled = !CommandLine.arguments.contains("--no-stealth")
@@ -268,14 +272,22 @@ final class OverlayController {
         NSLog("overlay windows built, %d windows (screens=%d, space=%d)", windows.count, screens.count, space == nil ? 0 : 1)
 
         // 2) 背景异步补上，都没有就保持黑底，不影响退出。
-        //    壁纸类先用上次抓的，再换成新抓的（壁纸可能已更换）；程序画的图缺哪块屏就在后台补画，几块屏一起画
+        //    壁纸类先用上次抓的，再换成新抓的（模糊壁纸直接按 1/4 分辨率抓取，减少 16 倍像素传输与 IOSurface）；
+        //    程序画的图缺哪块屏就在后台补画，几块屏一起画
         Task { @MainActor [missing] in
             if bg.usesWallpaper {
+                let quarter = bg == .blurred
                 for s in list {
-                    if let img = await WallpaperStore.shared.cached(s.displayID) { await self.applyBackground(img, bg, to: s.displayID) }
+                    if let img = await WallpaperStore.shared.cached(s.displayID) {
+                        await self.applyBackground(img, bg, to: s.displayID, downscale: true)
+                    }
                 }
-                let images = await WallpaperCapture.prewarm(screens: screens)
-                for (id, img) in images { await self.applyBackground(img, bg, to: id) }
+                let images = await WallpaperCapture.prewarm(screens: screens,
+                                                            scaleMultiplier: quarter ? 0.25 : 1,
+                                                            storeInCache: !quarter)
+                for (id, img) in images {
+                    await self.applyBackground(img, bg, to: id, downscale: !quarter)
+                }
                 NSLog("wallpaper applied %d/%d (%@)", images.count, screens.count, bg.rawValue)
             } else {
                 await withTaskGroup(of: (CGDirectDisplayID, CGImage?).self) { group in
@@ -292,8 +304,9 @@ final class OverlayController {
     }
 
     /// 抓到的壁纸按背景处理（模糊）再贴，处理放在后台线程；同一张原图只模糊一次
-    private func applyBackground(_ img: CGImage, _ bg: CurtainBackground, to id: CGDirectDisplayID) async {
-        applyWallpaper(await Task.detached { CurtainBackgroundCache.shared.prepare(bg, img, for: id) }.value, to: id)
+    private func applyBackground(_ img: CGImage, _ bg: CurtainBackground, to id: CGDirectDisplayID,
+                                 downscale: Bool = true) async {
+        applyWallpaper(await Task.detached { CurtainBackgroundCache.shared.prepare(bg, img, for: id, downscale: downscale) }.value, to: id)
     }
 
     /// 遮罩已经撤掉时 wallpaperLayers 是空的，什么也不做
@@ -307,12 +320,21 @@ final class OverlayController {
         dismissUnlock("幕布已撤下")
         removeExitMonitors()
         watchdog?.cancel(); watchdog = nil
+        if let obs = activateObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            activateObserver = nil
+        }
         power.release()
         for w in windows { w.orderOut(nil) }
         windows.removeAll()
         wallpaperLayers.removeAll()
         mode = nil
         screenCoalescer.reset()     // 清基线，也让排着的回调失效
+        // 非原图壁纸背景时释放原始全分辨率 IOSurface，并清掉模糊缓存里的原图强引用
+        if Prefs.curtainBackground != .wallpaper {
+            CurtainBackgroundCache.shared.dropPreparedSources()
+            Task { await WallpaperStore.shared.invalidate() }
+        }
     }
 
     // MARK: - 退出路径
@@ -363,6 +385,9 @@ final class OverlayController {
             onSynthetic: { [weak self] srcPID, reason in
                 // agent / cua-driver 的合成输入：放行，不关遮罩。tap 挂在主线程的 run loop 上
                 MainActor.assumeIsolated { self?.logSynthetic(srcPID, reason) }
+            },
+            onHumanMove: { [weak self] in
+                MainActor.assumeIsolated { self?.artActivity.wake() }
             }
         )
 
@@ -395,15 +420,31 @@ final class OverlayController {
 
     /// 只在按键 / 点击退出路径不可用时计时。监听正常时遮罩可以一直保留，
     /// 真实锁屏下用户也总能盲输密码解锁，解锁通知会撤掉遮罩。
+    /// 层级保护：SkyLightSpace 确认持有全部遮罩窗口时靠前台切换事件驱动 + 每 30 秒兜底；
+    /// 否则保持每秒一次检查，满足文档 < 1 秒的上限
     private func startWatchdog() {
         watchdog?.cancel()
+        if activateObserver == nil {
+            activateObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.guardLevel() }
+            }
+        }
         let limit = maxUnguardedTime
         watchdog = Task { @MainActor in
             var unguarded: TimeInterval = 0
+            var ticks = 0
             while !Task.isCancelled, !self.windows.isEmpty {
-                try? await Task.sleep(for: .seconds(1))
-                self.guardLevel()
-                unguarded = self.inputFilter.isHealthy ? 0 : unguarded + 1
+                let heldInSpace = self.space?.holds(self.windows) == true
+                let step: TimeInterval = heldInSpace ? 2 : 1
+                try? await Task.sleep(for: .seconds(step))
+                ticks += Int(step)
+                if !heldInSpace || ticks >= 30 {
+                    ticks = 0
+                    self.guardLevel()
+                }
+                unguarded = self.inputFilter.isHealthy ? 0 : unguarded + step
                 if unguarded >= limit {
                     NSLog("watchdog: 退出路径不可用已 %.0fs, 先锁屏再撤遮罩", limit)
                     await self.lockThenHide()
@@ -773,7 +814,8 @@ final class OverlayController {
 
     /// 中间的图案（CurtainArt.swift），设置里可换。dimmed：这块屏被调到 0 亮度，图案停住
     private func buildArt(_ art: CurtainArt, center: CGPoint, dimmed: Bool) -> NSView {
-        let v = NSHostingView(rootView: CurtainArtView(art: art, center: center, dimmed: dimmed, isAway: mode == .away))
+        let v = NSHostingView(rootView: CurtainArtView(art: art, center: center, dimmed: dimmed,
+                                                       isAway: mode == .away, activity: artActivity))
         v.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             v.widthAnchor.constraint(equalToConstant: art.size),
