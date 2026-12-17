@@ -49,6 +49,11 @@ public struct VisionGuardConfig: Sendable, Equatable {
     public var peepingConfirmDuration: TimeInterval = 0.45
     /// 慢放恢复：威胁完全消失后保持遮罩时长（默认 1.8s，落在 1.5–2.0s 区间）
     public var clearHoldDuration: TimeInterval = 1.8
+    /// 低于该画质（Vision faceCaptureQuality）的帧比对失败时不下陌生人结论，下一帧重验。
+    /// 实测：摄像头刚启动的首帧 q≈0.08–0.10、主人分数 0.17–0.30；曝光稳定后 q≈0.58、分数 0.90+
+    public var minStrangerVerdictQuality: Float = 0.30
+    /// 同一张脸持续低画质超过该时长仍按陌生人处理，避免暗光下真正的旁人一直被放过
+    public var lowQualityStrangerGrace: TimeInterval = 1.0
     /// 主人离开超时时长（默认 5.0s）
     public var ownerAbsentTimeout: TimeInterval = 5.0
     /// 主人档案模型标识（为空表示接受全部已录入模板）
@@ -69,6 +74,8 @@ public enum FaceDisposition: String, Sendable, Equatable {
     case ignoredHeadPose
     case ignoredStaticBackground
     case unalignedSkipped
+    /// 低画质帧比对失败：暂不下结论，下一帧重验
+    case lowQualityDeferred
 
     /// 是否被判定为正在看屏的偷窥威胁
     public var isThreat: Bool {
@@ -84,6 +91,8 @@ public enum FaceDisposition: String, Sendable, Equatable {
             return "陌生人"
         case .ignoredTooSmall, .ignoredHeadPose, .ignoredStaticBackground, .unalignedSkipped:
             return "忽略"
+        case .lowQualityDeferred:
+            return "待验证"
         }
     }
 
@@ -100,6 +109,8 @@ public enum FaceDisposition: String, Sendable, Equatable {
             return "静态背景"
         case .unalignedSkipped:
             return "对齐跳过"
+        case .lowQualityDeferred:
+            return "画质低/重验"
         }
     }
 }
@@ -196,6 +207,8 @@ public struct FaceTrack: Sendable, Equatable {
     public let id: Int
     public var boundingBox: CGRect
     public var lastSeenAt: TimeInterval
+    /// 轨迹建立时刻（低画质宽限期从这里起算）
+    public let firstSeenAt: TimeInterval
     public var missedFrames: Int
     /// 缓存的身份判定（nil 表示尚未完成首次 Embedding 校验）
     public var isOwner: Bool?
@@ -209,6 +222,7 @@ public struct FaceTrack: Sendable, Equatable {
         self.id = id
         self.boundingBox = boundingBox
         self.lastSeenAt = timestamp
+        self.firstSeenAt = timestamp
         self.missedFrames = 0
         self.isOwner = nil
         self.lastOwnerScore = nil
@@ -941,6 +955,7 @@ public final class VisionGuardEngine: NSObject, AVCaptureVideoDataOutputSampleBu
             var ownerScore = trackSnapshot?.lastOwnerScore
             var usedCache = !needInference
             var alignedOK = true
+            var verdictDeferred = false
 
             if needInference {
                 let alignedBuffer: CVPixelBuffer?
@@ -959,17 +974,26 @@ public final class VisionGuardEngine: NSObject, AVCaptureVideoDataOutputSampleBu
                         against: ownerTemplates,
                         threshold: config.ownerMatchThreshold
                     )
-                    isOwner = match.isOwner
-                    ownerScore = match.bestScore
-                    usedCache = false
-                    tracker.recordVerification(
-                        trackID: assignment.trackID,
-                        isOwner: match.isOwner,
-                        score: match.bestScore,
-                        embedding: embedding,
-                        staticEmbeddingSimilarityThreshold: config.staticEmbeddingSimilarityThreshold,
-                        at: timestamp
-                    )
+                    let trackAge = timestamp - (trackSnapshot?.firstSeenAt ?? timestamp)
+                    if !match.isOwner,
+                       face.captureQuality < config.minStrangerVerdictQuality,
+                       trackAge < config.lowQualityStrangerGrace {
+                        // 低画质帧（如摄像头刚启动、曝光未稳）算出的特征不可靠：
+                        // 不写回陌生人结论，保留原有缓存，下一帧重验
+                        verdictDeferred = true
+                    } else {
+                        isOwner = match.isOwner
+                        ownerScore = match.bestScore
+                        usedCache = false
+                        tracker.recordVerification(
+                            trackID: assignment.trackID,
+                            isOwner: match.isOwner,
+                            score: match.bestScore,
+                            embedding: embedding,
+                            staticEmbeddingSimilarityThreshold: config.staticEmbeddingSimilarityThreshold,
+                            at: timestamp
+                        )
+                    }
                 } else {
                     alignedOK = false
                 }
@@ -979,6 +1003,8 @@ public final class VisionGuardEngine: NSObject, AVCaptureVideoDataOutputSampleBu
             let disposition: FaceDisposition
             if !alignedOK && trackSnapshot?.isOwner == nil {
                 disposition = .unalignedSkipped
+            } else if verdictDeferred && trackSnapshot?.isOwner == nil {
+                disposition = .lowQualityDeferred
             } else if isOwner {
                 disposition = .owner
                 ownerPresent = true
@@ -1034,7 +1060,7 @@ public final class VisionGuardEngine: NSObject, AVCaptureVideoDataOutputSampleBu
         setCurrentState(newState)
 
         // 若出现新脸或有尚未归类人脸，切到 8–10 FPS 活跃采样以便在 0.4–0.6s 内迅速确认
-        hasPendingVerification = sawNewFace || activeThreatCount > 0 || reports.contains(where: { $0.disposition == .unalignedSkipped })
+        hasPendingVerification = sawNewFace || activeThreatCount > 0 || reports.contains(where: { $0.disposition == .unalignedSkipped || $0.disposition == .lowQualityDeferred })
 
         if let pixelBuffer {
             let w = CVPixelBufferGetWidth(pixelBuffer)

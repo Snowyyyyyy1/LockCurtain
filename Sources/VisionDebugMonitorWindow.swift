@@ -364,6 +364,8 @@ private struct VisionDebugMonitorView: View {
             return .red
         case .ignoredTooSmall, .ignoredHeadPose, .ignoredStaticBackground, .unalignedSkipped:
             return .gray
+        case .lowQualityDeferred:
+            return .yellow
         }
     }
 
