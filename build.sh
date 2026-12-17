@@ -23,7 +23,13 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-CERT="${LOCKCURTAIN_CERT:-$(cat .signing-cert 2>/dev/null || true)}"
+# 优先读环境变量 LOCKCURTAIN_CERT，其次当前目录 .signing-cert，再其次 git worktree 对应的主仓库 .signing-cert
+COMMON_GIT_DIR="$(git rev-parse --git-common-dir 2>/dev/null || true)"
+MAIN_CERT_FILE=""
+if [ -n "$COMMON_GIT_DIR" ] && [ -f "$COMMON_GIT_DIR/../.signing-cert" ]; then
+  MAIN_CERT_FILE="$COMMON_GIT_DIR/../.signing-cert"
+fi
+CERT="${LOCKCURTAIN_CERT:-$(cat .signing-cert 2>/dev/null || ([ -n "$MAIN_CERT_FILE" ] && cat "$MAIN_CERT_FILE" 2>/dev/null) || true)}"
 CERT="${CERT:--}"
 if [ "${1:-}" = "--debug" ]; then
   NAME="LockCurtain Debug"
