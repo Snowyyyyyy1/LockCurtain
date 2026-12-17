@@ -8,6 +8,9 @@
 #   重编译 / 改代码 / 改 Info.plist 都不影响已授予的权限。
 #   证书名取环境变量 LOCKCURTAIN_CERT，没有就读 .signing-cert（一行证书名，不进 git），
 #   都没有才退回 ad-hoc。自建证书：钥匙串访问 → 证书助理 → 创建证书，类型选「代码签名」。
+#   发布用 Developer ID（.signing-cert 写 Developer ID Application 证书名）：自签证书没有团队 ID，
+#   钥匙串只能按 cdhash 给配对记录分区（partition_id cdhash:…），每次重编译 / 每次自动更新都弹一次钥匙串授权；
+#   Developer ID 签的分区是 teamid:…，重编译和更新都不变（2026-12-17 实测）。给自签证书硬写 --team-identifier 不行：程序一启动就被系统杀掉
 #
 # 自动更新（Sparkle）：环境变量 LOCKCURTAIN_EDDSA_PUBLIC_KEY 给了公钥才打开，release.sh 会传；
 # 自己从源码编的版本没有公钥，不检查更新，也就不会被官方版本覆盖。

@@ -68,11 +68,17 @@ final class MemoryPairingStore: PairingRecordStore {
 /// 写穿缓存：读先查内存，写和删先落钥匙串、成功了才改内存。钥匙串仍是唯一的真相，缓存只省掉重复的同步 IPC——
 /// 扫描时每个广播包都要问一次 isPaired，幕布盖着时每 2 秒的问询回答要读、写一次计数（以前每次都是 SecItemCopyMatching）。
 /// 只在主线程用（PhonePairing 和 NetworkGateway 都跑在主队列）。在「钥匙串访问」里手动删掉的记录要重启 App 才认
+///
+/// 删除只有创建这条记录的那次编译做得到：换过编译（自动更新、重新编译）后 SecItemDelete 报 errSecInvalidOwnerEdit，
+/// 读和改却照常（Developer ID 签名，钥匙串按 teamid 分区，2026-12-17 实测）。删不掉就把内容改写成作废标记，
+/// 密钥随之抹掉；load 解不出作废标记，列手机时跳过它
 final class KeychainPairingStore: PairingRecordStore {
     let service: String
     private var records: [UUID: PairingRecord] = [:]
     /// nil = 还没从钥匙串列过一次
     private var phoneIDs: Set<UUID>?
+    /// 删不掉时写进去的内容：不是 40 字节，PairingRecord(decoding:) 解不出来
+    private static let tombstone = Data([0])
 
     init(service: String = (Bundle.main.bundleIdentifier ?? "dev.local.lockcurtain") + ".pairing") {
         self.service = service
@@ -112,7 +118,11 @@ final class KeychainPairingStore: PairingRecordStore {
     }
 
     func delete(_ phoneID: UUID) {
-        SecItemDelete(query(phoneID) as CFDictionary)
+        let status = SecItemDelete(query(phoneID) as CFDictionary)
+        if status != errSecSuccess, status != errSecItemNotFound {
+            let wiped = SecItemUpdate(query(phoneID) as CFDictionary, [kSecValueData as String: Self.tombstone] as CFDictionary)
+            NSLog("LockCurtain pairing: keychain delete failed (%d); overwrote with tombstone (%d)", status, wiped)
+        }
         records[phoneID] = nil
         phoneIDs?.remove(phoneID)
     }
@@ -133,6 +143,7 @@ final class KeychainPairingStore: PairingRecordStore {
         guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess,
               let items = out as? [[String: Any]] else { return [] }
         return items.compactMap { ($0[kSecAttrAccount as String] as? String).flatMap(UUID.init(uuidString:)) }
+            .filter { load($0) != nil }
     }
 }
 

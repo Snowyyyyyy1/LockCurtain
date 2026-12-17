@@ -427,6 +427,10 @@ ad-hoc（codesign --sign -）
 都没有才用 ad-hoc，并提示每次重新编译都要重新授权。自己建一张：钥匙串访问 → 证书助理 → 创建证书，
 类型选「代码签名」，然后 `echo "证书名" > .signing-cert`。
 
+钥匙串还有一层：配对记录（手机的密钥）存在登录钥匙串里，系统给每条记录记一个分区（`partition_id`）。
+自签证书没有团队 ID，分区只能是 `cdhash:…`，所以每次重新编译、每次自动更新后第一次读配对记录都会弹钥匙串授权。
+用 Developer ID 证书签，分区是 `teamid:…`，重新编译和更新都不再弹。发布版用的是 Developer ID。
+
 开发时用 `./build.sh --debug` 编调试版 `LockCurtain Debug.app`：bundle ID 是 `dev.local.lockcurtain.debug`，同一张证书签。
 系统权限、设置、运行时目录（`~/Library/Application Support/LockCurtain Debug/`）都和正式版分开，
 所以可以和 /Applications 里的正式版同时开着，互不抢控制套接字；第一次要单独给它两个权限。调试版永远不检查更新。
