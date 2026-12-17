@@ -407,14 +407,18 @@ do {
 
             let engine = VisionGuardEngine(aligner: aligner, embedder: embedder, profileStore: store)
             let d0 = engine.processImage(obama2, timestamp: 0.0)
+            // 旁人第一次比对失败只进入复核，不算威胁（单帧失手不会让遮罩闪一下）
+            let dV = engine.processImage(twoPeople, timestamp: 0.3)
             let d1 = engine.processImage(twoPeople, timestamp: 0.5)
             let d2 = engine.processImage(twoPeople, timestamp: 1.0)
             let d3 = engine.processImage(obama2, timestamp: 1.5)
             let d4 = engine.processImage(obama2, timestamp: 3.5)
 
             check(d0.state == .ownerClear && d0.ownerPresent, "端到端回放：仅主人 -> ownerClear")
-            check(d1.state.isPeepingSuspected && d1.activeThreatCount == 1, "端到端回放：出现旁人第 1 帧 -> peepingSuspected")
-            check(d2.state.isPeepingConfirmed && d2.inferenceCount == 0, "端到端回放：连续第 2 帧 -> peepingConfirmed 且命中 IoU 身份缓存")
+            check(dV.activeThreatCount == 0 && dV.faces.contains { $0.disposition == .verifying } && dV.ownerPresent,
+                  "端到端回放：旁人首次比对失败 -> 复核中，不算威胁，主人仍在")
+            check(d1.state.isPeepingSuspected && d1.activeThreatCount == 1, "端到端回放：连续第 2 次比对失败 -> peepingSuspected")
+            check(d2.state.isPeepingConfirmed && d2.inferenceCount == 0, "端到端回放：威胁持续 0.5s -> peepingConfirmed 且命中 IoU 身份缓存")
             check(d3.state.isPeepingConfirmed, "端到端回放：旁人刚离开 -> 慢放保持 peepingConfirmed")
             check(d4.state == .ownerClear, "端到端回放：旁人离开满 2.0s -> 恢复 ownerClear")
 
@@ -486,8 +490,11 @@ do {
                 check(coordinator.phase == .monitoring && !sink.latest.isActive, "联调 t=0.0s：画面清晰，未拉起遮罩")
 
                 // 帧 1：出现陌生人第 1 帧 -> peepingSuspected
+                _ = adapter.processOfflineImage(twoPeople, timestamp: 0.3)
+                check(adapter.state == .ownerClear && !sink.latest.isActive, "联调 t=0.3s：陌生人首次比对失败只复核，不拉遮罩")
+
                 _ = adapter.processOfflineImage(twoPeople, timestamp: 0.5)
-                check(adapter.state == .peepingSuspected(strangerCount: 1), "联调 t=0.5s：陌生人首帧 -> peepingSuspected(1)")
+                check(adapter.state == .peepingSuspected(strangerCount: 1), "联调 t=0.5s：连续第 2 次失败 -> peepingSuspected(1)")
 
                 // 帧 2：持续陌生人看屏 -> peepingConfirmed -> 自动拉起 .peeking 实时模糊
                 _ = adapter.processOfflineImage(twoPeople, timestamp: 1.0)

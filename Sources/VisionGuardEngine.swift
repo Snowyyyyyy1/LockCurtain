@@ -54,6 +54,10 @@ public struct VisionGuardConfig: Sendable, Equatable {
     public var minStrangerVerdictQuality: Float = 0.30
     /// 同一张脸持续低画质超过该时长仍按陌生人处理，避免暗光下真正的旁人一直被放过
     public var lowQualityStrangerGrace: TimeInterval = 1.0
+    /// 判成陌生人需要连续比对失败的次数：单帧失手（挡脸、模糊、转头）只触发下一帧复核
+    public var strangerConfirmVerifications: Int = 2
+    /// 轨迹特征池里新样本的权重（按画质再加权的滑动平均）。多帧平均能抵消单帧噪声
+    public var embeddingPoolNewWeight: Float = 0.5
     /// 主人离开超时时长（默认 5.0s）
     public var ownerAbsentTimeout: TimeInterval = 5.0
     /// 认出主人时自动学习外观变化（像 Face ID）；nil 关闭学习
@@ -76,8 +80,8 @@ public enum FaceDisposition: String, Sendable, Equatable {
     case ignoredHeadPose
     case ignoredStaticBackground
     case unalignedSkipped
-    /// 低画质帧比对失败：暂不下结论，下一帧重验
-    case lowQualityDeferred
+    /// 比对没通过但证据还不够（画质低，或只失败了一次）：暂不下陌生人结论，下一帧复核
+    case verifying
 
     /// 是否被判定为正在看屏的偷窥威胁
     public var isThreat: Bool {
@@ -93,7 +97,7 @@ public enum FaceDisposition: String, Sendable, Equatable {
             return "陌生人"
         case .ignoredTooSmall, .ignoredHeadPose, .ignoredStaticBackground, .unalignedSkipped:
             return "忽略"
-        case .lowQualityDeferred:
+        case .verifying:
             return "待验证"
         }
     }
@@ -111,8 +115,8 @@ public enum FaceDisposition: String, Sendable, Equatable {
             return "静态背景"
         case .unalignedSkipped:
             return "对齐跳过"
-        case .lowQualityDeferred:
-            return "画质低/重验"
+        case .verifying:
+            return "复核中"
         }
     }
 }
@@ -224,6 +228,11 @@ public struct FaceTrack: Sendable, Equatable {
     public var stillAnchor: CGRect
     /// 出现后明显动过：人是走进画面或会动的，海报从出现起就没动过。动过的脸永远不算静态背景
     public var hasMoved: Bool
+    /// 按画质加权的近期特征平均（已 L2 归一化）与样本数
+    public var pooledEmbedding: [Float]?
+    public var pooledCount: Int
+    /// 连续比对失败次数；> 0 时下一帧必须复核
+    public var consecutiveMisses: Int
 
     public init(id: Int, boundingBox: CGRect, timestamp: TimeInterval) {
         self.id = id
@@ -238,11 +247,14 @@ public struct FaceTrack: Sendable, Equatable {
         self.staticFrameStreak = 0
         self.stillAnchor = boundingBox
         self.hasMoved = false
+        self.pooledEmbedding = nil
+        self.pooledCount = 0
+        self.consecutiveMisses = 0
     }
 
     /// 判断本帧是否必须调用 CoreML 提取 Embedding
     public func needsEmbedding(at now: TimeInterval, ownerReverifyInterval: TimeInterval) -> Bool {
-        guard let isOwner, let lastVerifiedAt else {
+        guard let isOwner, let lastVerifiedAt, consecutiveMisses == 0 else {
             return true
         }
         if isOwner {
@@ -369,9 +381,35 @@ public final class FaceIoUTracker {
             }
         }
         tracks[idx].isOwner = isOwner
+        tracks[idx].consecutiveMisses = 0
         tracks[idx].lastOwnerScore = score
         tracks[idx].lastEmbedding = embedding
         tracks[idx].lastVerifiedAt = timestamp
+    }
+
+    /// 把本帧特征并入轨迹特征池，返回池化后的向量与样本数
+    public func pool(trackID: Int, embedding: [Float], weight: Float, newWeight: Float) -> (vector: [Float], count: Int)? {
+        guard let idx = tracks.firstIndex(where: { $0.id == trackID }),
+              let sample = FaceEmbedder.l2Normalize(embedding) else { return nil }
+        let pooled: [Float]
+        if let old = tracks[idx].pooledEmbedding {
+            // 画质低的帧权重小：w = newWeight × 画质，限制在 [0.1, newWeight]
+            let w = min(newWeight, max(0.1, newWeight * weight))
+            pooled = FaceEmbedder.l2Normalize(zip(old, sample).map { (1 - w) * $0 + w * $1 }) ?? sample
+        } else {
+            pooled = sample
+        }
+        tracks[idx].pooledEmbedding = pooled
+        tracks[idx].pooledCount += 1
+        return (pooled, tracks[idx].pooledCount)
+    }
+
+    /// 记一次比对失败，返回连续失败次数
+    @discardableResult
+    public func registerMiss(trackID: Int) -> Int {
+        guard let idx = tracks.firstIndex(where: { $0.id == trackID }) else { return 0 }
+        tracks[idx].consecutiveMisses += 1
+        return tracks[idx].consecutiveMisses
     }
 
     public func reset() {
@@ -1078,31 +1116,52 @@ public final class VisionGuardEngine: NSObject, AVCaptureVideoDataOutputSampleBu
 
                 if let alignedBuffer, let embedding = try? embedder.extractEmbedding(from: alignedBuffer) {
                     inferenceCount += 1
-                    let match = FaceEmbedder.matchOwner(
+                    // 单帧与轨迹特征池各比一次：任一认出主人即为主人；
+                    // 陌生人要连续失败够次数才下结论，单帧失手只触发下一帧复核
+                    let quality = face.captureQuality ?? 0
+                    let single = FaceEmbedder.matchOwner(
                         embedding: embedding,
                         against: ownerTemplates,
                         threshold: config.ownerMatchThreshold
                     )
-                    let trackAge = timestamp - (trackSnapshot?.firstSeenAt ?? timestamp)
-                    if !match.isOwner,
-                       (face.captureQuality ?? 0) < config.minStrangerVerdictQuality,
-                       trackAge < config.lowQualityStrangerGrace {
-                        // 低画质帧（如摄像头刚启动、曝光未稳）算出的特征不可靠：
-                        // 不写回陌生人结论，保留原有缓存，下一帧重验
-                        verdictDeferred = true
-                    } else {
-                        isOwner = match.isOwner
-                        ownerScore = match.bestScore
+                    let pooled = tracker.pool(
+                        trackID: assignment.trackID, embedding: embedding,
+                        weight: quality, newWeight: config.embeddingPoolNewWeight
+                    )
+                    let pooledMatch = (pooled?.count ?? 0) >= 2
+                        ? FaceEmbedder.matchOwner(embedding: pooled!.vector, against: ownerTemplates,
+                                                  threshold: config.ownerMatchThreshold)
+                        : nil
+                    let ownerNow = single.isOwner || (pooledMatch?.isOwner ?? false)
+                    let score = max(single.bestScore, pooledMatch?.bestScore ?? -1)
+
+                    var commit = true
+                    if !ownerNow {
+                        let misses = tracker.registerMiss(trackID: assignment.trackID)
+                        let trackAge = timestamp - (trackSnapshot?.firstSeenAt ?? timestamp)
+                        let lowQuality = quality < config.minStrangerVerdictQuality
+                            && trackAge < config.lowQualityStrangerGrace
+                        let alreadyStranger = trackSnapshot?.isOwner == false
+                        if lowQuality || (!alreadyStranger && misses < config.strangerConfirmVerifications) {
+                            // 证据不够：保留原有判定（新脸则待复核），下一帧复核
+                            commit = false
+                            verdictDeferred = true
+                        }
+                    }
+                    if commit {
+                        isOwner = ownerNow
+                        ownerScore = score
                         usedCache = false
                         tracker.recordVerification(
                             trackID: assignment.trackID,
-                            isOwner: match.isOwner,
-                            score: match.bestScore,
+                            isOwner: ownerNow,
+                            score: score,
                             embedding: embedding,
                             staticEmbeddingSimilarityThreshold: config.staticEmbeddingSimilarityThreshold,
                             at: timestamp
                         )
-                        if match.isOwner {
+                        // 只从本帧单独就高把握认出的样本学习，池化结果不作为学习依据
+                        if single.isOwner {
                             learnFromOwnerMatch(embedding: embedding, face: face, faceCount: detectedFaces.count)
                         }
                     }
@@ -1116,7 +1175,7 @@ public final class VisionGuardEngine: NSObject, AVCaptureVideoDataOutputSampleBu
             if !alignedOK && trackSnapshot?.isOwner == nil {
                 disposition = .unalignedSkipped
             } else if verdictDeferred && trackSnapshot?.isOwner == nil {
-                disposition = .lowQualityDeferred
+                disposition = .verifying
             } else if isOwner {
                 disposition = .owner
                 ownerPresent = true
@@ -1172,7 +1231,9 @@ public final class VisionGuardEngine: NSObject, AVCaptureVideoDataOutputSampleBu
         setCurrentState(newState)
 
         // 若出现新脸或有尚未归类人脸，切到 8–10 FPS 活跃采样以便在 0.4–0.6s 内迅速确认
-        hasPendingVerification = sawNewFace || activeThreatCount > 0 || reports.contains(where: { $0.disposition == .unalignedSkipped || $0.disposition == .lowQualityDeferred })
+        hasPendingVerification = sawNewFace || activeThreatCount > 0
+            || reports.contains(where: { $0.disposition == .unalignedSkipped || $0.disposition == .verifying })
+            || tracker.tracks.contains(where: { $0.consecutiveMisses > 0 })
 
         if let pixelBuffer {
             let w = CVPixelBufferGetWidth(pixelBuffer)
