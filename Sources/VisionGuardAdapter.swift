@@ -3,7 +3,7 @@
 // [INPUT]: 依赖 AppKit、AVFoundation、VisionGuardEngine、FaceAligner、FaceEmbedder、OwnerProfileStore、AntiPeepTypes
 // [OUTPUT]: 导出 VisionGuardAdapterError、EnrollmentFrameFeedback、VisionGuardAdapter
 // [POS]: 实现 VisionGuardSource，将后台相机/ANE 管线安全桥接到 MainActor；提供按需懒加载、锁屏/休眠停机、
-//        可视化交互面容录入（带预览会话与逐帧反馈及取消）及零开销可开关调试诊断回调
+//        可视化交互面容录入（带预览会话与逐帧反馈及取消）、零开销可开关调试诊断回调及调试用人脸小图导出
 // [PROTOCOL]: Update this header on change, then check GEMINI.md
 
 import AppKit
@@ -25,6 +25,7 @@ public enum VisionGuardAdapterError: Error, LocalizedError {
     case failedToConfigureSession
     case enrollmentTimeout(collected: Int, target: Int)
     case enrollmentCancelled
+    case cameraNotRunning
 
     public var errorDescription: String? {
         switch self {
@@ -44,6 +45,8 @@ public enum VisionGuardAdapterError: Error, LocalizedError {
             return "面容录入超时（仅采集到 \(collected)/\(target) 帧清晰单一正面人脸）。请保持光线充足、正对摄像头且画面中只有你本人后重试。"
         case .enrollmentCancelled:
             return "已取消面容录入。"
+        case .cameraNotRunning:
+            return "视觉防偷窥的摄像头没有在运行，请先开启。"
         }
     }
 }
@@ -340,6 +343,21 @@ public final class VisionGuardAdapter: VisionGuardSource {
 
     public var learnedUpdateCount: Int {
         profileStore.learnedTemplates(matchingModel: config.modelIdentifier).reduce(0) { $0 + ($1.updateCount ?? 0) }
+    }
+
+    /// 仅调试：接下来 seconds 秒把对齐后的 112×112 人脸存进一个 0700 临时目录，返回目录。
+    /// 只存对齐小图、不存整帧；用于离线对比不同识别模型，用完由调用方删除
+    public func startFaceDump(seconds: TimeInterval) throws -> URL {
+        guard let engine, isCameraRunning else { throw VisionGuardAdapterError.cameraNotRunning }
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lc-face-dump-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        engine.setFaceDumpDirectory(dir)
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak engine] in
+            engine?.setFaceDumpDirectory(nil)
+        }
+        return dir
     }
 
     /// 清空自动学习的模板（学歪了时让用户一键回到只用录入模板）

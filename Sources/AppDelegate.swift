@@ -242,6 +242,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return await enrollReply(role: .primary)
         case "enroll-owner-alt":
             return await enrollReply(role: .alternate)
+        case "dump-faces":
+            // 仅调试版：存 12 秒对齐后的人脸小图，离线对比识别模型用
+            guard AppPaths.isDebugBuild else { return ["ok": false, "error": "仅调试版可用"] }
+            do {
+                let dir = try visionGuard.startFaceDump(seconds: 12)
+                var reply = await statusWithAntiPeep()
+                reply["dumpDirectory"] = dir.path
+                return reply
+            } catch {
+                return await failureReply(error)
+            }
         case "reset-learned":
             if case .failure(let error) = visionGuard.resetLearnedTemplates() {
                 return await failureReply(error)

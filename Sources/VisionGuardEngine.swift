@@ -1,6 +1,6 @@
 // VisionGuardEngine.swift —— 端侧 2D 人脸识别与视觉防偷窥核心引擎
 //
-// [INPUT]: 依赖 AVFoundation、CoreGraphics、CoreVideo、FaceAligner、FaceEmbedder、OwnerProfileStore、AntiPeepTypes
+// [INPUT]: 依赖 AVFoundation、CoreGraphics、CoreImage（仅调试存图）、CoreVideo、FaceAligner、FaceEmbedder、OwnerProfileStore、AntiPeepTypes
 // [OUTPUT]: 导出 VisionGuardConfig、FaceDisposition、TrackedFaceReport、VisionFrameDiagnostics、
 //           FaceIoUTracker、PeepingFilter、VisionGuardStateMachine、AdaptiveFrameThrottler、VisionGuardEngine
 // [POS]: 防偷窥视觉管线核心；整合低功耗采样、IoU 追踪、防误报过滤、快遮慢放滞回状态机及每帧调试诊断输出
@@ -8,6 +8,7 @@
 
 import AVFoundation
 import CoreGraphics
+import CoreImage
 import CoreVideo
 import Foundation
 
@@ -737,6 +738,9 @@ public final class VisionGuardEngine: NSObject, AVCaptureVideoDataOutputSampleBu
     private var hasPendingVerification = false
     /// 摄像头设备与当前出帧节奏（只在 start/stop 与 processingQueue 上访问）
     private var captureDevice: AVCaptureDevice?
+    /// 仅调试：非 nil 时每个处理帧都对齐并把 112×112 人脸存成 PNG（离线对比模型用），只在 processingQueue 上访问
+    private var faceDumpDirectory: URL?
+    private lazy var faceDumpContext = CIContext()
     private var appliedFrameInterval: TimeInterval = 0
     private var lastFrameTimestamp: TimeInterval?
     private var smoothedFPS: Double = 0
@@ -923,6 +927,18 @@ public final class VisionGuardEngine: NSObject, AVCaptureVideoDataOutputSampleBu
     // MARK: - AVCaptureVideoDataOutputSampleBufferDelegate
     // --------------------------------------------------------------------------
 
+    /// 仅调试：开始或停止把对齐后的人脸存到目录（nil 停止）
+    public func setFaceDumpDirectory(_ url: URL?) {
+        processingQueue.async { self.faceDumpDirectory = url }
+    }
+
+    private func dumpAlignedFace(_ buffer: CVPixelBuffer, to dir: URL, timestamp: TimeInterval, trackID: Int, quality: Float) {
+        let image = CIImage(cvPixelBuffer: buffer)
+        let name = String(format: "f%.3f_t%d_q%.2f.png", timestamp, trackID, quality)
+        try? faceDumpContext.writePNGRepresentation(of: image, to: dir.appendingPathComponent(name),
+                                        format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+    }
+
     /// 认出主人后交给 FaceTemplateLearner 判断要不要学；学习失败不影响识别
     private func learnFromOwnerMatch(embedding: [Float], face: DetectedFace, faceCount: Int) {
         guard let policy = config.learningPolicy else { return }
@@ -1026,6 +1042,7 @@ public final class VisionGuardEngine: NSObject, AVCaptureVideoDataOutputSampleBu
         // 拿到人脸框后先更新追踪器，再只对需要重新比对的脸做关键点与质量分析：
         // 主人身份缓存期间大多数帧只跑最轻的人脸框检测
         let config = self.config
+        let dumping = faceDumpDirectory != nil
         var trackedAssignments: [(trackID: Int, isNew: Bool)]?
         let detailFor: ([CGRect]) -> IndexSet = { [tracker] boxes in
             let assigned = tracker.update(boxes: boxes, at: timestamp)
@@ -1037,7 +1054,7 @@ public final class VisionGuardEngine: NSObject, AVCaptureVideoDataOutputSampleBu
                     at: timestamp,
                     ownerReverifyInterval: config.ownerReverifyInterval
                 ) ?? true
-                if needs { picks.insert(i) }
+                if needs || dumping { picks.insert(i) }
             }
             return picks
         }
@@ -1093,10 +1110,10 @@ public final class VisionGuardEngine: NSObject, AVCaptureVideoDataOutputSampleBu
             }
 
             let trackSnapshot = tracker.track(id: assignment.trackID)
-            let needInference = trackSnapshot?.needsEmbedding(
+            let needInference = dumping || (trackSnapshot?.needsEmbedding(
                 at: timestamp,
                 ownerReverifyInterval: config.ownerReverifyInterval
-            ) ?? true
+            ) ?? true)
 
             var isOwner = trackSnapshot?.isOwner ?? false
             var ownerScore = trackSnapshot?.lastOwnerScore
@@ -1114,6 +1131,10 @@ public final class VisionGuardEngine: NSObject, AVCaptureVideoDataOutputSampleBu
                     alignedBuffer = nil
                 }
 
+                if let dir = faceDumpDirectory, let alignedBuffer {
+                    dumpAlignedFace(alignedBuffer, to: dir, timestamp: timestamp,
+                                    trackID: assignment.trackID, quality: face.captureQuality ?? 0)
+                }
                 if let alignedBuffer, let embedding = try? embedder.extractEmbedding(from: alignedBuffer) {
                     inferenceCount += 1
                     // 单帧与轨迹特征池各比一次：任一认出主人即为主人；
