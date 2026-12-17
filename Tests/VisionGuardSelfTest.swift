@@ -433,6 +433,19 @@ do {
                 check(tplCount == 1 && vState == "ownerClear" && faceCount == 1 && ownerScore > 0.60,
                       String(format: "状态快照完整 (templates=%d, state=%@, faces=%d, score=%.3f)", tplCount, vState, faceCount, ownerScore))
 
+                // 验证调试诊断增强字段（身份标签、威胁标记、过滤原因、实测 FPS）
+                if let lastDiag = adapter.latestDiagnostics, let ownerFace = lastDiag.faces.first {
+                    check(ownerFace.identityLabel == "主人" && !ownerFace.isThreat && ownerFace.filterReason == nil,
+                          "诊断人脸框元数据正确 (owner)")
+                    check(lastDiag.measuredFPS > 0, String(format: "诊断包含实测 FPS (%.2f)", lastDiag.measuredFPS))
+                }
+                check(FaceDisposition.peepingThreat.isThreat && FaceDisposition.peepingThreat.identityLabel == "陌生人",
+                      "威胁人脸 disposition 元数据正确")
+                check(FaceDisposition.ignoredHeadPose.filterReason == "侧头/未看屏"
+                      && FaceDisposition.ignoredTooSmall.filterReason == "过小/远景"
+                      && FaceDisposition.ignoredStaticBackground.filterReason == "静态背景",
+                      "忽略人脸过滤原因文案完整")
+
                 // 验证锁屏/休眠状态切换不误拉摄像头
                 adapter.handleScreenLocked()
                 check(adapter.isSuspendedBySystem && adapter.state == .idle && !adapter.isCameraRunning, "锁屏事件置为系统暂停且摄像头关闭")

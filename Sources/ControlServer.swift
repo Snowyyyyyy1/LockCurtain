@@ -1,5 +1,10 @@
 // ControlServer.swift —— 本机控制接口：Unix 域套接字 + 命令行
 //
+// [INPUT]: 依赖 AppKit、CurtainCapture.swift 中的 AppPaths（按正式版/调试版路径隔离套接字与锁）
+// [OUTPUT]: 导出 ControlSocket、ControlServer、ControlClient
+// [POS]: 本机 IPC 控制面；正式版使用 LockCurtain/control.sock，调试版按 bundle 路径隔离套接字防止多调试包互抢
+// [PROTOCOL]: Update this header on change, then check GEMINI.md
+//
 // 套接字：~/Library/Application Support/LockCurtain/control.sock，权限 0600，
 // 并用 getpeereid 校验对方 uid，只接受当前用户的连接。这个控制接口不监听任何网络端口。
 // App 另有一个手机用的 TCP 监听（PhoneNetwork.swift），默认关，用户在「设置 › 手机」里打开才会起；
@@ -27,7 +32,7 @@
 import AppKit
 
 enum ControlSocket {
-    static var path: String { AppPaths.file("control.sock").path }
+    static var path: String { AppPaths.controlSocketFile.path }
 
     static func address() -> sockaddr_un? {
         var addr = sockaddr_un()
@@ -107,7 +112,7 @@ final class ControlServer {
         // 用文件锁决定谁提供服务：拿不到锁说明已有实例（比如 open -n 又起了一个），不抢。
         // 先连一下再 unlink + bind 的做法在两个实例同时启动时会互相删掉对方的套接字。
         // 锁随进程退出自动释放，fd 不关
-        let lockFD = open(AppPaths.file("control.lock").path, O_CREAT | O_RDWR, 0o600)
+        let lockFD = open(AppPaths.controlLockFile.path, O_CREAT | O_RDWR, 0o600)
         guard lockFD >= 0, flock(lockFD, LOCK_EX | LOCK_NB) == 0 else {
             if lockFD >= 0 { close(lockFD) }
             NSLog("ControlServer: 已有实例在提供服务，跳过")

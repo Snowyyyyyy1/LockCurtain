@@ -1,10 +1,10 @@
 // VisionGuardAdapter.swift —— VisionGuardEngine 与 AntiPeepCoordinator 的桥接适配器
 //
-// 职责：
-//   1. 实现 VisionGuardSource 协议，把后台相机/ANE 推理管线的 VisionGuardState 安全桥接到 MainActor
-//   2. 默认关闭摄像头、按需懒加载 CoreML 模型（绝不在 App 启动时访问摄像头或触发 TCC 弹窗）
-//   3. 监听系统锁屏/解锁与休眠/唤醒通知，锁屏或合盖休眠时立即停止摄像头熄灭绿灯，解锁/唤醒后按需自动恢复
-//   4. 提供 5 帧异步主人面容录入、模板清空与状态快照（供菜单栏与 ControlServer CLI 使用）
+// [INPUT]: 依赖 AppKit、AVFoundation、VisionGuardEngine、FaceAligner、FaceEmbedder、OwnerProfileStore、AntiPeepTypes
+// [OUTPUT]: 导出 VisionGuardAdapterError、EnrollmentFrameFeedback、VisionGuardAdapter
+// [POS]: 实现 VisionGuardSource，将后台相机/ANE 管线安全桥接到 MainActor；提供按需懒加载、锁屏/休眠停机、
+//        可视化交互面容录入（带预览会话与逐帧反馈及取消）及零开销可开关调试诊断回调
+// [PROTOCOL]: Update this header on change, then check GEMINI.md
 
 import AppKit
 import AVFoundation
@@ -24,6 +24,7 @@ public enum VisionGuardAdapterError: Error, LocalizedError {
     case noCameraAvailable
     case failedToConfigureSession
     case enrollmentTimeout(collected: Int, target: Int)
+    case enrollmentCancelled
 
     public var errorDescription: String? {
         switch self {
@@ -34,14 +35,46 @@ public enum VisionGuardAdapterError: Error, LocalizedError {
         case .alreadyEnrolling:
             return "正在录入主人面容，请等待当前采样完成。"
         case .cameraPermissionDenied:
-            return "未获得摄像头权限，请到「系统设置 → 隐私与安全性 → 摄像头」允许 LockCurtain Debug 访问摄像头。"
+            return "未获得摄像头权限，请到「系统设置 → 隐私与安全性 → 相机」允许本应用访问摄像头。"
         case .noCameraAvailable:
             return "未检测到可用的前置摄像头。"
         case .failedToConfigureSession:
             return "无法初始化摄像头视频采集管线。"
         case .enrollmentTimeout(let collected, let target):
             return "面容录入超时（仅采集到 \(collected)/\(target) 帧清晰单一正面人脸）。请保持光线充足、正对摄像头且画面中只有你本人后重试。"
+        case .enrollmentCancelled:
+            return "已取消面容录入。"
         }
+    }
+}
+
+/// 录入过程中每一帧的实时视觉反馈（供 FaceEnrollWindow 叠画人脸框、进度与引导文案）
+public struct EnrollmentFrameFeedback: Sendable, Equatable {
+    /// 归一化人脸框（左上角原点 0...1）
+    public let faceBoxes: [CGRect]
+    public let faceCount: Int
+    public let collectedSamples: Int
+    public let targetSamples: Int
+    public let latestQuality: Float?
+    public let guidanceText: String
+    public let isAcceptableFrame: Bool
+
+    public init(
+        faceBoxes: [CGRect],
+        faceCount: Int,
+        collectedSamples: Int,
+        targetSamples: Int,
+        latestQuality: Float?,
+        guidanceText: String,
+        isAcceptableFrame: Bool
+    ) {
+        self.faceBoxes = faceBoxes
+        self.faceCount = faceCount
+        self.collectedSamples = collectedSamples
+        self.targetSamples = targetSamples
+        self.latestQuality = latestQuality
+        self.guidanceText = guidanceText
+        self.isAcceptableFrame = isAcceptableFrame
     }
 }
 
@@ -54,10 +87,12 @@ private final class OwnerEnrollmentCollector: NSObject, AVCaptureVideoDataOutput
     private let embedder: FaceEmbedder
     private let targetSamples: Int
     private let onProgress: (Int, Int) -> Void
+    private let onFeedback: ((EnrollmentFrameFeedback) -> Void)?
     private let onComplete: ([([Float], Float)]) -> Void
 
     private var collected: [([Float], Float)] = []
     private var lastCaptureAt: TimeInterval = 0
+    private var lastFeedbackAt: TimeInterval = 0
     private var finished = false
 
     init(
@@ -65,12 +100,14 @@ private final class OwnerEnrollmentCollector: NSObject, AVCaptureVideoDataOutput
         embedder: FaceEmbedder,
         targetSamples: Int,
         onProgress: @escaping (Int, Int) -> Void,
+        onFeedback: ((EnrollmentFrameFeedback) -> Void)? = nil,
         onComplete: @escaping ([([Float], Float)]) -> Void
     ) {
         self.aligner = aligner
         self.embedder = embedder
         self.targetSamples = max(1, targetSamples)
         self.onProgress = onProgress
+        self.onFeedback = onFeedback
         self.onComplete = onComplete
     }
 
@@ -81,21 +118,79 @@ private final class OwnerEnrollmentCollector: NSObject, AVCaptureVideoDataOutput
     ) {
         guard !finished else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        guard (now - lastCaptureAt) >= 0.35 else { return }
+        let shouldEmitUI = onFeedback != nil && (now - lastFeedbackAt) >= 0.08
+        let canCaptureSample = (now - lastCaptureAt) >= 0.35
+        guard shouldEmitUI || canCaptureSample else { return }
         guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
-        guard let faces = try? aligner.detectFaces(in: pb), faces.count == 1,
-              let face = faces.first,
-              face.widthRatio >= 0.12,
-              face.captureQuality >= 0.35,
-              let aligned = aligner.alignFace(in: pb, face: face),
+        let faces = (try? aligner.detectFaces(in: pb)) ?? []
+        let boxes = faces.map(\.topLeftBoundingBox)
+
+        func emit(quality: Float?, text: String, acceptable: Bool) {
+            guard let onFeedback else { return }
+            lastFeedbackAt = now
+            onFeedback(EnrollmentFrameFeedback(
+                faceBoxes: boxes,
+                faceCount: faces.count,
+                collectedSamples: collected.count,
+                targetSamples: targetSamples,
+                latestQuality: quality,
+                guidanceText: text,
+                isAcceptableFrame: acceptable
+            ))
+        }
+
+        if faces.isEmpty {
+            if shouldEmitUI { emit(quality: nil, text: "未检测到人脸，请正对镜头", acceptable: false) }
+            return
+        }
+        if faces.count > 1 {
+            if shouldEmitUI { emit(quality: nil, text: "检测到 \(faces.count) 张脸，请保持单人入镜", acceptable: false) }
+            return
+        }
+
+        let face = faces[0]
+        if face.widthRatio < 0.12 {
+            if shouldEmitUI { emit(quality: face.captureQuality, text: "距离过远，请靠近摄像头", acceptable: false) }
+            return
+        }
+        if let yaw = face.yaw, abs(yaw) > 0.50 {
+            if shouldEmitUI { emit(quality: face.captureQuality, text: "请正对镜头，不要大幅侧头", acceptable: false) }
+            return
+        }
+        if face.captureQuality < 0.35 {
+            if shouldEmitUI {
+                let pct = Int((face.captureQuality * 100).rounded())
+                emit(quality: face.captureQuality, text: "画面清晰度偏低（\(pct)%），请保持稳定与光线充足", acceptable: false)
+            }
+            return
+        }
+
+        if !canCaptureSample {
+            if shouldEmitUI {
+                emit(quality: face.captureQuality, text: "正在采样 \(collected.count)/\(targetSamples)，请保持正对镜头…", acceptable: true)
+            }
+            return
+        }
+
+        guard let aligned = aligner.alignFace(in: pb, face: face),
               let emb = try? embedder.extractEmbedding(from: aligned) else {
+            if shouldEmitUI {
+                emit(quality: face.captureQuality, text: "请正对镜头，确保双眼与嘴部清晰可见", acceptable: false)
+            }
             return
         }
 
         lastCaptureAt = now
         collected.append((emb, face.captureQuality))
         onProgress(collected.count, targetSamples)
+        emit(
+            quality: face.captureQuality,
+            text: collected.count >= targetSamples
+                ? "采样完成 \(collected.count)/\(targetSamples)"
+                : "正在采样 \(collected.count)/\(targetSamples)，请保持正对镜头…",
+            acceptable: true
+        )
 
         if collected.count >= targetSamples {
             finished = true
@@ -120,6 +215,7 @@ public final class VisionGuardAdapter: VisionGuardSource {
         didSet {
             if state != oldValue {
                 onStateChange?(state)
+                onStatusUpdate?()
             }
         }
     }
@@ -147,6 +243,12 @@ public final class VisionGuardAdapter: VisionGuardSource {
 
     /// 运行态或录入态变化回调（便于菜单栏刷新）
     public var onStatusUpdate: (() -> Void)?
+    /// 调试小窗每帧诊断订阅（关闭调试小窗时为 nil，零额外开销）
+    public var onDebugDiagnostics: ((VisionFrameDiagnostics) -> Void)?
+
+    /// 当前运行中的监测采集会话（供调试小窗直接挂 AVCaptureVideoPreviewLayer）
+    public var activeCaptureSession: AVCaptureSession? { engine?.activeCaptureSession }
+    public var currentCaptureAspectRatio: CGFloat { engine?.currentCaptureAspectRatio ?? (4.0 / 3.0) }
 
     public var isSuspendedBySystem: Bool { isSuspendedByLock || isSuspendedBySleep }
 
@@ -160,6 +262,7 @@ public final class VisionGuardAdapter: VisionGuardSource {
     private var embedder: FaceEmbedder?
     private var engine: VisionGuardEngine?
     private var activeEnrollmentSession: AVCaptureSession?
+    private var cancelActiveEnrollment: (() -> Void)?
     private var lifecycleObserversRegistered = false
     private var wakeResumeTask: Task<Void, Never>?
 
@@ -421,7 +524,9 @@ public final class VisionGuardAdapter: VisionGuardSource {
         role: FaceTemplateRole = .primary,
         label: String = "正面",
         sampleCount: Int = 5,
-        timeoutSeconds: TimeInterval = 25.0
+        timeoutSeconds: TimeInterval = 25.0,
+        onSessionReady: ((AVCaptureSession, CGFloat) -> Void)? = nil,
+        onFrameFeedback: ((EnrollmentFrameFeedback) -> Void)? = nil
     ) async -> Result<FaceTemplate, Error> {
         guard !isEnrolling else {
             return .failure(VisionGuardAdapterError.alreadyEnrolling)
@@ -439,6 +544,7 @@ public final class VisionGuardAdapter: VisionGuardSource {
         }
 
         defer {
+            cancelActiveEnrollment = nil
             isEnrolling = false
             enrollingProgress = ""
             onStatusUpdate?()
@@ -461,7 +567,9 @@ public final class VisionGuardAdapter: VisionGuardSource {
                 aligner: aligner,
                 embedder: emb,
                 targetSamples: sampleCount,
-                timeoutSeconds: timeoutSeconds
+                timeoutSeconds: timeoutSeconds,
+                onSessionReady: onSessionReady,
+                onFrameFeedback: onFrameFeedback
             )
 
             guard !samples.isEmpty else {
@@ -490,9 +598,33 @@ public final class VisionGuardAdapter: VisionGuardSource {
                   saved.label, saved.role.rawValue, profileStore.profile.templates.count)
             return .success(saved)
         } catch {
-            lastError = error.localizedDescription
-            NSLog("VisionGuardAdapter: enrollment failed: %@", error.localizedDescription)
+            if case VisionGuardAdapterError.enrollmentCancelled = error {
+                NSLog("VisionGuardAdapter: enrollment cancelled by user")
+            } else {
+                lastError = error.localizedDescription
+                NSLog("VisionGuardAdapter: enrollment failed: %@", error.localizedDescription)
+            }
             return .failure(error)
+        }
+    }
+
+    /// 主动取消正在进行的面容录入（关闭录入窗时立即停止采集并熄灭摄像头绿灯）
+    public func cancelEnrollment() {
+        cancelActiveEnrollment?()
+        cancelActiveEnrollment = nil
+    }
+
+    /// 只读查询当前摄像头授权状态（不触发系统弹窗）
+    public static func cameraAuthorizationStatus() -> AVAuthorizationStatus {
+        AVCaptureDevice.authorizationStatus(for: .video)
+    }
+
+    /// 主动向系统请求摄像头权限
+    public static func requestCameraAccess() async -> Bool {
+        await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            AVCaptureDevice.requestAccess(for: .video) { ok in
+                cont.resume(returning: ok)
+            }
         }
     }
 
@@ -601,6 +733,7 @@ public final class VisionGuardAdapter: VisionGuardSource {
             Task { @MainActor [weak self] in
                 guard let self, self.isCameraRunning else { return }
                 self.latestDiagnostics = diag
+                self.onDebugDiagnostics?(diag)
             }
         }
         eng.onStateChange = { [weak self] newState, diag in
@@ -643,7 +776,9 @@ public final class VisionGuardAdapter: VisionGuardSource {
         aligner: FaceAligner,
         embedder: FaceEmbedder,
         targetSamples: Int,
-        timeoutSeconds: TimeInterval
+        timeoutSeconds: TimeInterval,
+        onSessionReady: ((AVCaptureSession, CGFloat) -> Void)? = nil,
+        onFrameFeedback: ((EnrollmentFrameFeedback) -> Void)? = nil
     ) async throws -> [([Float], Float)] {
         try await withCheckedThrowingContinuation { cont in
             let enrollQueue = DispatchQueue(label: "dev.local.lockcurtain.enroll", qos: .userInitiated)
@@ -698,6 +833,7 @@ public final class VisionGuardAdapter: VisionGuardSource {
                     retainedDelegate = nil
                     Task { @MainActor [weak self] in
                         self?.activeEnrollmentSession = nil
+                        self?.cancelActiveEnrollment = nil
                     }
                     cont.resume(with: result)
                 }
@@ -713,6 +849,11 @@ public final class VisionGuardAdapter: VisionGuardSource {
                         Task { @MainActor [weak self] in
                             self?.enrollingProgress = "正在采样 \(current)/\(total)（保持正对摄像头）…"
                             self?.onStatusUpdate?()
+                        }
+                    },
+                    onFeedback: onFrameFeedback == nil ? nil : { feedback in
+                        Task { @MainActor in
+                            onFrameFeedback?(feedback)
                         }
                     },
                     onComplete: { samples in
@@ -731,8 +872,19 @@ public final class VisionGuardAdapter: VisionGuardSource {
                 session.addOutput(output)
                 session.commitConfiguration()
 
+                let dims = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
+                let aspect: CGFloat = (dims.width > 0 && dims.height > 0)
+                    ? CGFloat(dims.width) / CGFloat(dims.height)
+                    : (4.0 / 3.0)
+
                 Task { @MainActor [weak self] in
                     self?.activeEnrollmentSession = session
+                    self?.cancelActiveEnrollment = {
+                        enrollQueue.async {
+                            finish(.failure(VisionGuardAdapterError.enrollmentCancelled))
+                        }
+                    }
+                    onSessionReady?(session, aspect)
                 }
 
                 let timer = DispatchWorkItem {

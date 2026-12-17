@@ -26,15 +26,49 @@ struct CurtainInfo: Codable {
 
 /// 运行时文件放在当前用户的 ~/Library/Application Support/LockCurtain/ 下，不放 /tmp：
 /// /tmp 所有用户共享，别的用户能往里写豁免 pid、伪造 overlay.json。
-/// 调试版（build.sh --debug）用 LockCurtain Debug/，和正式版同时开着也不抢控制套接字、不共用规则
+/// 调试版（build.sh --debug）用 LockCurtain Debug/，并按 bundle 路径隔离控制套接字与锁，
+/// 和正式版或其他路径的旧调试包同时开着也不抢控制套接字、不共用规则
 enum AppPaths {
+    static let isDebugBuild: Bool = (Bundle.main.bundleIdentifier?.hasSuffix(".debug") == true)
+        || Bundle.main.bundlePath.contains("LockCurtain Debug.app")
+
     static let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent(Bundle.main.bundleIdentifier?.hasSuffix(".debug") == true ? "LockCurtain Debug" : "LockCurtain",
+        .appendingPathComponent(isDebugBuild ? "LockCurtain Debug" : "LockCurtain",
                                 isDirectory: true)
 
     static func file(_ name: String) -> URL {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent(name)
+    }
+
+    /// 调试版按 bundle 路径派生短哈希后缀，防止 /Applications 旧调试包与 worktree 调试包互抢 control.sock；
+    /// 正式版始终保持 control.sock / control.lock 不变。
+    private static var debugInstanceTag: String? {
+        guard isDebugBuild else { return nil }
+        let standardized = URL(fileURLWithPath: Bundle.main.bundlePath).standardizedFileURL.path
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in standardized.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 0x100000001b3
+        }
+        let hex = String(format: "%06llx", hash & 0xff_ffff)
+        let candidate = dir.appendingPathComponent("ctl-\(hex).sock").path
+        // macOS sockaddr_un.sun_path 上限 104 字节，超限时退回默认名
+        return candidate.utf8.count < 100 ? hex : nil
+    }
+
+    static var controlSocketFile: URL {
+        if let tag = debugInstanceTag {
+            return file("ctl-\(tag).sock")
+        }
+        return file("control.sock")
+    }
+
+    static var controlLockFile: URL {
+        if let tag = debugInstanceTag {
+            return file("ctl-\(tag).lock")
+        }
+        return file("control.lock")
     }
 }
 

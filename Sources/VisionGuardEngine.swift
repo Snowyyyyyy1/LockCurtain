@@ -1,7 +1,10 @@
 // VisionGuardEngine.swift —— 端侧 2D 人脸识别与视觉防偷窥核心引擎
 //
-// 整合摄像头低功耗采样、IoU 多目标追踪、防误报过滤、快遮慢放滞回状态机，
-// 向上层动态毛玻璃遮罩输出统一的 VisionGuardState（定义于 AntiPeepTypes.swift）。
+// [INPUT]: 依赖 AVFoundation、CoreGraphics、CoreVideo、FaceAligner、FaceEmbedder、OwnerProfileStore、AntiPeepTypes
+// [OUTPUT]: 导出 VisionGuardConfig、FaceDisposition、TrackedFaceReport、VisionFrameDiagnostics、
+//           FaceIoUTracker、PeepingFilter、VisionGuardStateMachine、AdaptiveFrameThrottler、VisionGuardEngine
+// [POS]: 防偷窥视觉管线核心；整合低功耗采样、IoU 追踪、防误报过滤、快遮慢放滞回状态机及每帧调试诊断输出
+// [PROTOCOL]: Update this header on change, then check GEMINI.md
 
 import AVFoundation
 import CoreGraphics
@@ -66,6 +69,39 @@ public enum FaceDisposition: String, Sendable, Equatable {
     case ignoredHeadPose
     case ignoredStaticBackground
     case unalignedSkipped
+
+    /// 是否被判定为正在看屏的偷窥威胁
+    public var isThreat: Bool {
+        self == .peepingThreat
+    }
+
+    /// 调试叠加框使用的身份标签
+    public var identityLabel: String {
+        switch self {
+        case .owner:
+            return "主人"
+        case .peepingThreat:
+            return "陌生人"
+        case .ignoredTooSmall, .ignoredHeadPose, .ignoredStaticBackground, .unalignedSkipped:
+            return "忽略"
+        }
+    }
+
+    /// 非威胁非主人时的过滤原因（供调试小窗标注灰框原因）
+    public var filterReason: String? {
+        switch self {
+        case .owner, .peepingThreat:
+            return nil
+        case .ignoredTooSmall:
+            return "过小/远景"
+        case .ignoredHeadPose:
+            return "侧头/未看屏"
+        case .ignoredStaticBackground:
+            return "静态背景"
+        case .unalignedSkipped:
+            return "对齐跳过"
+        }
+    }
 }
 
 /// 单张人脸的帧级追踪与识别诊断
@@ -81,6 +117,10 @@ public struct TrackedFaceReport: Sendable, Equatable {
     public let usedCachedIdentity: Bool
     public let staticFrameStreak: Int
     public let disposition: FaceDisposition
+
+    public var identityLabel: String { disposition.identityLabel }
+    public var isThreat: Bool { disposition.isThreat }
+    public var filterReason: String? { disposition.filterReason }
 
     public init(
         trackID: Int,
@@ -120,6 +160,7 @@ public struct VisionFrameDiagnostics: Sendable, Equatable {
     public let inferenceCount: Int
     public let processingMilliseconds: Double
     public let targetFPS: Double
+    public let measuredFPS: Double
 
     public init(
         timestamp: TimeInterval,
@@ -130,7 +171,8 @@ public struct VisionFrameDiagnostics: Sendable, Equatable {
         activeThreatCount: Int,
         inferenceCount: Int,
         processingMilliseconds: Double,
-        targetFPS: Double
+        targetFPS: Double,
+        measuredFPS: Double = 0
     ) {
         self.timestamp = timestamp
         self.state = state
@@ -141,6 +183,7 @@ public struct VisionFrameDiagnostics: Sendable, Equatable {
         self.inferenceCount = inferenceCount
         self.processingMilliseconds = processingMilliseconds
         self.targetFPS = targetFPS
+        self.measuredFPS = measuredFPS
     }
 }
 
@@ -621,8 +664,23 @@ public final class VisionGuardEngine: NSObject, AVCaptureVideoDataOutputSampleBu
     private var _currentState: VisionGuardState = .idle
     private var _isRunning = false
     private var hasPendingVerification = false
+    private var lastFrameTimestamp: TimeInterval?
+    private var smoothedFPS: Double = 0
 
     private var captureSession: AVCaptureSession?
+    private var _captureAspectRatio: CGFloat = 4.0 / 3.0
+
+    public var activeCaptureSession: AVCaptureSession? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return captureSession
+    }
+
+    public var currentCaptureAspectRatio: CGFloat {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _captureAspectRatio
+    }
 
     public var currentState: VisionGuardState {
         stateLock.lock()
@@ -715,16 +773,24 @@ public final class VisionGuardEngine: NSObject, AVCaptureVideoDataOutputSampleBu
         session.addOutput(output)
         session.commitConfiguration()
 
+        let dims = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
+        let aspect: CGFloat = (dims.width > 0 && dims.height > 0)
+            ? CGFloat(dims.width) / CGFloat(dims.height)
+            : (4.0 / 3.0)
+
         let now = ProcessInfo.processInfo.systemUptime
         processingQueue.sync {
             self.tracker.reset()
             self.throttler.reset()
             self.stateMachine.activate(at: now)
             self.hasPendingVerification = false
+            self.lastFrameTimestamp = nil
+            self.smoothedFPS = 0
         }
 
         stateLock.lock()
         self.captureSession = session
+        self._captureAspectRatio = aspect
         self._isRunning = true
         self._currentState = .ownerClear
         stateLock.unlock()
@@ -747,6 +813,8 @@ public final class VisionGuardEngine: NSObject, AVCaptureVideoDataOutputSampleBu
             self.throttler.reset()
             self.stateMachine.deactivate()
             self.hasPendingVerification = false
+            self.lastFrameTimestamp = nil
+            self.smoothedFPS = 0
         }
     }
 
@@ -755,6 +823,8 @@ public final class VisionGuardEngine: NSObject, AVCaptureVideoDataOutputSampleBu
         tracker.reset()
         throttler.reset()
         hasPendingVerification = false
+        lastFrameTimestamp = nil
+        smoothedFPS = 0
         if let timestamp {
             stateMachine.activate(at: timestamp)
             setCurrentState(.ownerClear)
@@ -966,7 +1036,28 @@ public final class VisionGuardEngine: NSObject, AVCaptureVideoDataOutputSampleBu
         // 若出现新脸或有尚未归类人脸，切到 8–10 FPS 活跃采样以便在 0.4–0.6s 内迅速确认
         hasPendingVerification = sawNewFace || activeThreatCount > 0 || reports.contains(where: { $0.disposition == .unalignedSkipped })
 
+        if let pixelBuffer {
+            let w = CVPixelBufferGetWidth(pixelBuffer)
+            let h = CVPixelBufferGetHeight(pixelBuffer)
+            if w > 0 && h > 0 {
+                let ratio = CGFloat(w) / CGFloat(h)
+                stateLock.lock()
+                _captureAspectRatio = ratio
+                stateLock.unlock()
+            }
+        }
+
         let elapsedMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
+        if let prev = lastFrameTimestamp, timestamp > prev {
+            let instFPS = 1.0 / max(0.001, timestamp - prev)
+            smoothedFPS = smoothedFPS == 0 ? instFPS : (smoothedFPS * 0.65 + instFPS * 0.35)
+        }
+        lastFrameTimestamp = timestamp
+
+        let targetFPS = throttler.targetFPS(
+            state: newState,
+            hasPendingVerification: hasPendingVerification
+        )
         let diagnostics = VisionFrameDiagnostics(
             timestamp: timestamp,
             state: newState,
@@ -976,10 +1067,8 @@ public final class VisionGuardEngine: NSObject, AVCaptureVideoDataOutputSampleBu
             activeThreatCount: activeThreatCount,
             inferenceCount: inferenceCount,
             processingMilliseconds: elapsedMs,
-            targetFPS: throttler.targetFPS(
-                state: newState,
-                hasPendingVerification: hasPendingVerification
-            )
+            targetFPS: targetFPS,
+            measuredFPS: smoothedFPS > 0 ? smoothedFPS : targetFPS
         )
 
         onDiagnostics?(diagnostics)

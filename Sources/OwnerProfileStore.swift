@@ -99,7 +99,8 @@ public enum OwnerProfileStorageBackend: Sendable, Equatable {
         fileName: String = "owner-face-profile.json"
     ) -> OwnerProfileStorageBackend {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        let isDebug = Bundle.main.bundleIdentifier?.hasSuffix(".debug") == true
+        let isDebug = (Bundle.main.bundleIdentifier?.hasSuffix(".debug") == true)
+            || Bundle.main.bundlePath.contains("LockCurtain Debug.app")
         let folderName = isDebug ? "LockCurtain Debug" : "LockCurtain"
         let url = base
             .appendingPathComponent(folderName, isDirectory: true)
