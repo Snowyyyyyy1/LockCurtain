@@ -153,6 +153,26 @@ do {
     _ = tracker.update(boxes: [ownerBox2, movedBox], at: 2.5)
     check((tracker.track(id: posterID)?.staticFrameStreak ?? 99) == 0, "人脸移动后静态计数清零")
 
+    // 明显动过的脸（走进画面后坐定）之后再静止也不算静态背景
+    for step in 1...10 {
+        _ = tracker.update(boxes: [ownerBox2, movedBox], at: 2.5 + Double(step) * 0.2)
+    }
+    check((tracker.track(id: posterID)?.staticFrameStreak ?? 99) == 0, "动过的脸静止 10 帧仍不计为静态背景")
+
+    // 缓慢挪动：每帧只动 0.5%（逐帧看都算静止），累计位移超出容差后重新起算
+    do {
+        let slow = FaceIoUTracker()
+        var box = CGRect(x: 0.40, y: 0.30, width: 0.15, height: 0.20)
+        let id = slow.update(boxes: [box], at: 0)[0].trackID
+        var maxStreak = 0
+        for step in 1...12 {
+            box.origin.x += 0.005
+            _ = slow.update(boxes: [box], at: Double(step) * 0.2)
+            maxStreak = max(maxStreak, slow.track(id: id)?.staticFrameStreak ?? 0)
+        }
+        check(maxStreak < 8, "缓慢挪动的人不会累积成静态背景 (max streak=\(maxStreak))")
+    }
+
     // 连续漏检超过 maxMissedFrames 后清除旧轨迹
     _ = tracker.update(boxes: [], at: 3.0)
     _ = tracker.update(boxes: [], at: 3.2)

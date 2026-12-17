@@ -218,6 +218,10 @@ public struct FaceTrack: Sendable, Equatable {
     public var lastEmbedding: [Float]?
     /// 位置与尺寸几乎不变的连续帧计数（用于过滤海报/背景静态人脸）
     public var staticFrameStreak: Int
+    /// 本轮静止的起点框：和它比累计位移，缓慢挪动的人不会被逐帧比较漏掉
+    public var stillAnchor: CGRect
+    /// 出现后明显动过：人是走进画面或会动的，海报从出现起就没动过。动过的脸永远不算静态背景
+    public var hasMoved: Bool
 
     public init(id: Int, boundingBox: CGRect, timestamp: TimeInterval) {
         self.id = id
@@ -230,6 +234,8 @@ public struct FaceTrack: Sendable, Equatable {
         self.lastVerifiedAt = nil
         self.lastEmbedding = nil
         self.staticFrameStreak = 0
+        self.stillAnchor = boundingBox
+        self.hasMoved = false
     }
 
     /// 判断本帧是否必须调用 CoreML 提取 Embedding
@@ -296,21 +302,28 @@ public final class FaceIoUTracker {
             matchedBoxes.insert(candidate.boxIndex)
             matchedTrackIndices.insert(candidate.trackIndex)
 
-            let prevBox = tracks[candidate.trackIndex].boundingBox
+            let ti = candidate.trackIndex
             let newBox = boxes[candidate.boxIndex]
-            let nearlyStill = Self.isBoxNearlyStill(
-                prevBox,
-                newBox,
-                centerTolerance: staticCenterTolerance,
-                sizeTolerance: staticSizeTolerance
-            )
+            let anchor = tracks[ti].stillAnchor
+            if Self.isBoxNearlyStill(anchor, newBox,
+                                     centerTolerance: staticCenterTolerance, sizeTolerance: staticSizeTolerance) {
+                tracks[ti].staticFrameStreak = tracks[ti].hasMoved ? 0 : tracks[ti].staticFrameStreak + 1
+            } else {
+                // 只超出一点点按检测框抖动处理，仅重新起算；明显位移才永久标记「动过」，
+                // 避免海报因为框抖了一下就一直被当成旁人
+                let factor = Self.movedToleranceFactor
+                if !Self.isBoxNearlyStill(anchor, newBox,
+                                          centerTolerance: staticCenterTolerance * factor,
+                                          sizeTolerance: staticSizeTolerance * factor) {
+                    tracks[ti].hasMoved = true
+                }
+                tracks[ti].stillAnchor = newBox
+                tracks[ti].staticFrameStreak = 0
+            }
 
-            tracks[candidate.trackIndex].boundingBox = newBox
-            tracks[candidate.trackIndex].lastSeenAt = timestamp
-            tracks[candidate.trackIndex].missedFrames = 0
-            tracks[candidate.trackIndex].staticFrameStreak = nearlyStill
-                ? tracks[candidate.trackIndex].staticFrameStreak + 1
-                : 0
+            tracks[ti].boundingBox = newBox
+            tracks[ti].lastSeenAt = timestamp
+            tracks[ti].missedFrames = 0
 
             assignments[candidate.boxIndex] = (tracks[candidate.trackIndex].id, false)
         }
@@ -363,6 +376,9 @@ public final class FaceIoUTracker {
         tracks.removeAll()
         nextID = 1
     }
+
+    /// 位移超过静止容差的这个倍数，才算真的动过（而不是检测框抖动）
+    public static let movedToleranceFactor = 3.0
 
     public static func isBoxNearlyStill(
         _ a: CGRect,
