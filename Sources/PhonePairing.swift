@@ -11,6 +11,7 @@
 // 幕布盖着、手机连着时每 2 秒读一次 RSSI（撤下要看距离）并写进日志；幕布打开时不读，蓝牙不白忙。
 // 还不按距离自动盖。
 //
+// 手机报过「走近撤下」关着：RSSI 照旧 2 秒一读（「现在撤下」时手头就有样本），问询降到 120 秒一次（写入会叫醒手机 App）。
 // 手机撤下幕布：幕布盖着、手机连着时，每 2 秒往手机收件箱写一条签名的问询（Poll，带新的随机 nonce；
 // 写入会把后台的 App 叫醒），手机回签名的 Presence（此刻解锁着 / 锁着 / 关着）。签名和计数由
 // PairingAuthority 验，撤不撤由 LiftGate 判（新鲜、边沿、近），撤就调 onLift（只撤 LockCurtain 的遮罩，
@@ -27,12 +28,13 @@
 //     不认得的外设 30 s 才断，并暂时不理（30 s → … → 5 min，翻倍），到点自动放出来。见 ReconnectPolicy.swift 的 NoIdentifyPolicy。
 //     连上的手机里 App 重新启动（服务重建，didModifyServices）：马上断开、马上重连，不等扫描。
 //   * 认得的手机报「service not found」（App 在启动中 / 没开）：这个标识 3 s → 6 s → 12 s → … → 5 min 退避，扫到时的连接间隔跟着
-//     退避走（3/6/12 s，最长 15 s）；手机重新发布服务时清零。
+//     退避走（3/6/12 s，最长 15 s）；手机重新发布服务时清零。退避中只有广播带明文服务 UUID（App 在前台）才扫到就连；
+//     只带哈希 UUID 的后台广播不算数（App 进程没了也会发），等退避到点再连。
 //   * 配过、蓝牙开着、没连上时扫描一直开着（允许重复上报）：退避只拉开挂起式连接的失败重试，
 //     一扫到手机的服务（手机 App 刚重新打开 / 手机重启后打开 App）就马上连。App 一启动就扫、就连，不等。
 //     退避中扫到：第一次马上连，之后同一个标识每 30 秒最多连一次（每个广播包都会报一次，连上就断时不能打转）；
 //     早断计数只在订阅成功时清零（唤醒 / 蓝牙重新打开也清），扫到不清。
-//   * 挂起的 connect() 系统不会超时：挂了 60 秒还没连上、或扫到它在广播却还卡在连 10 秒以上，取消重挂；
+//   * 挂起的 connect() 系统不会超时：挂了 10 分钟还没连上、或扫到它在广播却还卡在连 10 秒以上，取消重挂；
 //     唤醒 / 蓝牙重新打开时挂着的全部取消重挂。
 //   * 健康检查：每 30 秒，配过、蓝牙开着、没有认过身份的手机连着时，把记得的标识（退避中的除外）重新挂上连接、
 //     确保在扫、放出到点的标识。系统唤醒（NSWorkspace.didWake / screensDidWake）也会重新挂。
@@ -237,8 +239,8 @@ final class PhonePairing: NSObject, ObservableObject {
         /// 收到 lift-poll 但新鲜 RSSI 样本还不够 3 个：快采够了再发 Poll，免得刚盖上就误报太远
         var pendingManualPoll = false
         var manualPollDeadline: DispatchWorkItem?
-        /// 这台手机在本次盖幕布期间报过「走近撤下关闭（off）」：停掉 2 秒 RSSI 与高频问询，
-        /// 仅每 120 秒轻探一次兼容老版本手机；新版手机切回开关或点「现在撤下」走 lift-poll 立刻生效
+        /// 这台手机在本次盖幕布期间报过「走近撤下关闭（off）」：RSSI 照旧 2 秒一读，问询降到
+        /// 每 120 秒轻探一次（兼容老版本手机）；新版手机切回开关或点「现在撤下」走 lift-poll 立刻生效
         var autoLiftOff = false
         var lastOffProbeAt = Date.distantPast
         init(_ peripheral: CBPeripheral) { self.peripheral = peripheral }
@@ -709,10 +711,16 @@ final class PhonePairing: NSObject, ObservableObject {
         central?.cancelPeripheralConnection(peer.peripheral)
     }
 
-    /// 只在幕布盖着且有手机连着时转：
-    /// - 「走近撤下」开着的手机：每 2 秒读 RSSI + 发 Poll；
-    /// - 报过关闭（off）的手机：不读 RSSI，仅每 120 秒发一次轻探 Poll（60x 降频，兼顾老版本 iPhone 切回开关）
+    /// 只在幕布盖着且有手机连着时转，每 2 秒一轮：
+    /// - 每台连着的手机都读 RSSI。读 RSSI 是 Mac 在现有连接上取值，不写手机、不叫醒手机 App；
+    ///   「走近撤下」关着时也要读：「现在撤下」(lift-poll) 来时手头就有 3 个新鲜样本，不用临时快采
+    ///   （实测临时快采一次约 0.8 秒，1.5 秒兜底到点只凑到 2 个，LiftNow 被拒，撤下拖到 4～7 秒，2026-12-17）
+    /// - 「走近撤下」开着的手机：每轮再发 Poll；
+    /// - 报过关闭（off）的手机：Poll 每 120 秒一次轻探（写入会叫醒手机 App，降频省手机电，兼顾老版本 iPhone 切回开关）
+    private static let rssiSampleInterval: TimeInterval = 2
     private static let autoLiftOffProbeInterval: TimeInterval = 120
+    /// lift-poll 来时新鲜样本不够 3 个（刚盖上 / 刚连上）：快采最多等这么久再问。一次读约 0.8 秒，3 个要 2.4 秒左右
+    private static let manualPollFallback: TimeInterval = 3
 
     private func updateRSSITimer() {
         let connected = peers.values.filter { $0.peripheral.state == .connected }
@@ -721,16 +729,13 @@ final class PhonePairing: NSObject, ObservableObject {
             rssiTimer = nil
             return
         }
-        let anyActive = connected.contains { !$0.autoLiftOff }
-        let desiredInterval: TimeInterval = anyActive ? 2 : Self.autoLiftOffProbeInterval
-        if let existing = rssiTimer, abs(existing.timeInterval - desiredInterval) < 0.1 { return }
-        rssiTimer?.invalidate()
-        rssiTimer = Timer.scheduledTimer(withTimeInterval: desiredInterval, repeats: true) { [weak self] _ in
+        guard rssiTimer == nil else { return }
+        rssiTimer = Timer.scheduledTimer(withTimeInterval: Self.rssiSampleInterval, repeats: true) { [weak self] _ in
             guard let self else { return }
             let now = Date()
             for peer in self.peers.values where peer.peripheral.state == .connected {
+                peer.peripheral.readRSSI()
                 if !peer.autoLiftOff {
-                    peer.peripheral.readRSSI()
                     self.poll(peer)
                 } else if now.timeIntervalSince(peer.lastOffProbeAt) >= Self.autoLiftOffProbeInterval - 1 {
                     peer.lastOffProbeAt = now
@@ -971,14 +976,12 @@ final class PhonePairing: NSObject, ObservableObject {
                     peer.lastOffProbeAt = now
                     if !peer.autoLiftOff {
                         peer.autoLiftOff = true
-                        Self.log("lift: auto-lift off on \(id.uuidString); switching to 120s probe without RSSI")
-                        updateRSSITimer()
+                        Self.log("lift: auto-lift off on \(id.uuidString); RSSI every 2s, poll every 120s")
                     }
                 } else if peer.autoLiftOff {
                     peer.autoLiftOff = false
                     peer.lastOffProbeAt = .distantPast
-                    Self.log("lift: auto-lift re-enabled on \(id.uuidString); resuming 2s poll & RSSI")
-                    updateRSSITimer()
+                    Self.log("lift: auto-lift re-enabled on \(id.uuidString); resuming 2s poll")
                 }
             }
         case .liftNow:
@@ -1054,7 +1057,7 @@ final class PhonePairing: NSObject, ObservableObject {
                     self.poll(peer, behindPendingWrites: true)
                 }
                 peer.manualPollDeadline = fallback
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: fallback)
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.manualPollFallback, execute: fallback)
                 peer.peripheral.readRSSI()
             }
         case "ping":
@@ -1164,6 +1167,23 @@ final class PhonePairing: NSObject, ObservableObject {
         }
     }
 
+    /// 订阅上了、认得的配对手机却迟迟不表明身份：往它的收件箱写一条签名的幕布状态，用写入把后台的 App 叫醒。
+    /// 日志里有 153 次订阅后 8 秒都没有 ping、断开重连后又秒回（订阅没叫醒 App），每次空耗 13～15 秒（2026-12-17）。
+    /// 手机收到验过签名的消息就算确认、再发 name: 表明身份；这里不因此认身份，认身份仍只看手机的签名命令
+    private static let identifyNudgeDelay: TimeInterval = 1.5
+
+    private func scheduleIdentifyNudge(_ peer: Peer) {
+        let id = peer.peripheral.identifier
+        guard isPaired, let phoneID = KnownPeripherals.phoneID(of: id, in: knownEntries()) else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.identifyNudgeDelay) { [weak self, weak peer] in
+            guard let self, let peer, self.peers[id] === peer, peer.phoneID == nil, peer.subscribed,
+                  peer.peripheral.state == .connected,
+                  let state = self.authority.stateMessage(closed: self.curtainClosed, for: phoneID) else { return }
+            Self.log("identify: \(id.uuidString) silent \(Self.identifyNudgeDelay)s after subscribing; writing signed state to wake the phone app")
+            self.send(state, to: peer)
+        }
+    }
+
     /// 短静默到点：接着连这个标识（不等 30 秒一次的健康检查；扫到它也会连，这里是兜底，保证一直有东西在重试）
     private func scheduleHoldResume(_ id: UUID, after delay: TimeInterval) {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay + 0.1) { [weak self] in
@@ -1236,10 +1256,20 @@ extension PhonePairing: CBCentralManagerDelegate {
             if firstThisScan { Self.log("discovered \(id.uuidString) name=\(name) rssi=\(RSSI) (ignored for now)") }
             return
         }
-        // 手机在广播我们的服务（App 在跑）：马上连。退避中（早断 / 这个标识没服务）也是第一次扫到马上连，
+        // 扫到我们的服务 UUID：马上连。退避中（早断 / 这个标识没服务）也是第一次扫到马上连，
         // 之后同一个标识每 30 秒最多一次——每个广播包都报一次，连上就断的话不能每包都连。
         // 早断计数只在订阅 / 认出身份成功时才清零
         let missing = identifierBackoff[id]?.holding(at: now) ?? false
+        // 「没服务」退避中、广播里只有哈希过的服务 UUID（iOS 后台广播的溢出区）：不算「App 在跑」。
+        // 实测 App 进程没了时手机照样发这种广播，GATT 里却没有我们的服务，按扫到就连会每 15 秒空连一次、
+        // 连几个小时（2026-12-12 连了 455 次）。等退避到点由挂起式连接去试；App 在前台时广播带明文 UUID，照旧马上连
+        let plainUUIDs = advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []
+        if missing, !plainUUIDs.contains(Self.serviceUUID) {
+            if logThrottle.shouldLog("discover.hashedOnly.\(id)", value: "held", at: now, every: Self.repeatLogEvery) {
+                Self.log("backoff: \(id.uuidString) advertising hashed service UUID only (app not in foreground); waiting for missing-service backoff")
+            }
+            return
+        }
         let holding = holdingAfterEarlyDrops || missing
         // 认得的手机「没有服务」的退避：扫到时的连接间隔跟着退避走（3/6/12 s，最长 15 s）；别的退避照旧 30 s
         let interval = missing && !holdingAfterEarlyDrops
@@ -1404,7 +1434,10 @@ extension PhonePairing: CBPeripheralDelegate {
             resetEarlyDrops(reason: "subscribed")
             discoveryLimiter.succeeded(peripheral.identifier)
             // 计时从订阅上开始（不是从连上开始）：手机后台时表明身份要好几秒
-            if !wasSubscribed, !windowOpen { scheduleIdentifyCheck(peer) }
+            if !wasSubscribed, !windowOpen {
+                scheduleIdentifyCheck(peer)
+                scheduleIdentifyNudge(peer)
+            }
         } else if peripheral.state == .connected {
             // 连着却退订了（手机那边服务重建过）：这条连接没用了，断开交给正常重连
             cancelQuietly(peer, why: "outbox no longer notifying")
@@ -1473,11 +1506,8 @@ extension PhonePairing: CBPeripheralDelegate {
                         peer.manualPollDeadline = nil
                         poll(peer, behindPendingWrites: true)
                     } else if curtainClosed, peripheral.state == .connected {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self, weak peer] in
-                            guard let self, let peer, peer.pendingManualPoll, self.curtainClosed,
-                                  peer.peripheral.state == .connected else { return }
-                            peer.peripheral.readRSSI()
-                        }
+                        // 样本还不够：回调一到就读下一次（一次读本身就要一个连接间隔，不用再人为隔开）
+                        peripheral.readRSSI()
                     }
                 }
             }

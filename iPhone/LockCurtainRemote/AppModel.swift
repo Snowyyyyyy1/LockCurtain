@@ -633,10 +633,14 @@ final class AppModel {
             startLift()
             return
         }
+        // 面容和 lift-poll 并行：验面容的同时请 Mac 先问一次，通过后马上用那条问询回 LiftNow（链路里只在 liftNow 发）
+        link.prepareLift()
         let context = LAContext()
         context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "撤下这台电脑的幕布") { [weak self] ok, _ in
-            guard ok else { return }
-            Task { @MainActor in self?.startLift() }
+            Task { @MainActor in
+                guard ok else { self?.link.cancelPreparedLift(); return }
+                self?.startLift()
+            }
         }
     }
 

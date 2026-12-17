@@ -5,7 +5,7 @@
 // 两只眼还会盯光标，多一个参数 MechEye.Stare，记着光标什么时候动过、眼球最近一跳的起止点。
 // 不动的层（外壳、表盘、墙板、锁身、纸）带每帧都要算的阴影和模糊：ArtLayerCache 按尺寸画成位图，
 // 每帧贴图、只画动的部分。不传缓存层时（Tools/EyePreview）照旧逐层现画，结果一样。
-// 遮罩上的图案在这块屏被调到 0 亮度时整个停住；离开模式下光标 30 秒没动降到每秒 8 帧，一动马上回到 30 帧。
+// 遮罩上的图案在这块屏被调到 0 亮度时整个停住；遮罩上（看效果除外）光标 30 秒没动降到每秒 8 帧、2 分钟停帧，一动马上回到 30 帧。
 // 新加一种图案：在 CurtainArt 里加一个 case，补上 title / size / offsetY / layeredDraw（有不动的层再补 staticBack / staticFront）。
 
 import AppKit
@@ -172,7 +172,7 @@ enum ArtLayerCache {
     }
 }
 
-/// 离开模式下光标静止分档：30 秒降到 8 帧，2 分钟彻底停帧（0 FPS），光标一动由 CurtainActivity 即时唤醒
+/// 遮罩上（看效果除外）光标静止分档：30 秒降到 8 帧，2 分钟彻底停帧（0 FPS），光标一动由 CurtainActivity 即时唤醒
 private enum IdleThrottle {
     static let after: TimeInterval = 30
     static let sleepAfter: TimeInterval = 120
@@ -217,8 +217,9 @@ struct CurtainArtView: View {
     var center: CGPoint?
     /// 这块屏被离开模式调到 0 亮度：看不见，停在一帧
     var dimmed = false
-    /// 离开模式：光标 30 秒没动降到每秒 8 帧，2 分钟停到 0 帧
-    var isAway = false
+    /// 遮罩上（离开模式、锁屏模式，看效果除外）：光标 30 秒没动降到每秒 8 帧，2 分钟停到 0 帧。
+    /// 锁屏模式真人一动遮罩就撤，用不着唤醒；以前只在离开模式降帧，锁屏挂一夜也一直 30 帧
+    var idleThrottle = false
     /// 真人鼠标移动时由 OverlayController 唤醒已停帧的图案
     var activity: CurtainActivity? = nil
     @State private var stare = MechEye.Stare()
@@ -241,7 +242,7 @@ struct CurtainArtView: View {
                         // 遮罩吞掉鼠标移动，但光标照样动（系统画的），每帧读一次光标位置就够，不用新权限
                         let cursor = NSEvent.mouseLocation
                         if !paused, art.stares, let center { stare.feed(t, cursor: cursor, eye: center) }
-                        if !paused, isAway { throttle(t, cursor: cursor) }
+                        if !paused, idleThrottle { throttle(t, cursor: cursor) }
                         draw(&g, size, paused ? art.stillTime(t) : t, paused ? nil : stare, layers)
                     }
                 }
@@ -250,7 +251,7 @@ struct CurtainArtView: View {
             }
         }
         .onReceive(activity?.$wakeToken.dropFirst().eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()) { _ in
-            guard isAway else { return }
+            guard idleThrottle else { return }
             idle.markActive()
             if sleeping { sleeping = false }
             if slow { slow = false }

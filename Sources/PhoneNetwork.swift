@@ -10,6 +10,8 @@
 //   * 端口：49200–49999 里挑一个存进 UserDefaults（phoneNet.port），以后一直用，占用了才换
 //   * 每条网络连接上（认出手机后、以及每次回 Ack 之后）发一条签名的 Poll 当新鲜度挑战：
 //     手机之后的命令要带这里面的 nonce（n1:<nonce>:<命令>），单次有效，不进 LiftGate
+//   * Tailscale 的 IPv4 在后台查 MagicDNS 名字（反查 DNS，再退到 tailscale status --json），
+//     查到了设置里就给手机抄「名字:端口」，地址换了不用重填；查不到照旧给 IP
 //
 // 所有回调都在 queue（默认主队列）上；内部状态也只在 queue 上碰。
 
@@ -42,10 +44,13 @@ struct NetworkAddressEntry: Equatable {
     var interface: String
     var host: String
     var isIPv6: Bool
+    /// Tailscale 的 MagicDNS 名字（如 mac.tail1234.ts.net）：查到了就给手机抄名字，IP 换了也不用重填
+    var dnsName: String? = nil
 
-    /// 手机里填的样子：ip:port，IPv6 用 [::]:port
+    /// 手机里填的样子：名字:port（有 MagicDNS 名字时）、ip:port，IPv6 用 [::]:port
     func text(port: UInt16) -> String {
-        isIPv6 ? "[\(host)]:\(port)" : "\(host):\(port)"
+        if let dnsName { return "\(dnsName):\(port)" }
+        return isIPv6 ? "[\(host)]:\(port)" : "\(host):\(port)"
     }
 
     var label: String { kind.label }
@@ -111,6 +116,60 @@ enum NetworkAddresses {
             }
         }
         return NetworkAddressEntry(kind: kind, interface: interface, host: host, isIPv6: isIPv6)
+    }
+
+    /// 查 Tailscale IP 的 MagicDNS 名字（会阻塞，别在主线程调）。
+    /// 先反查 DNS（开了 MagicDNS 时 Tailscale 的 100.100.100.100 应答自己网段的 PTR），
+    /// 查不到再问 Tailscale 自带的命令行（status --json 的 Self.DNSName）。只认 .ts.net 结尾的名字；去掉末尾的点
+    static func magicDNSName(for ip: String) -> String? {
+        if let name = reverseLookup(ip).flatMap(acceptMagicDNS) { return name }
+        return tailscaleCLISelfName().flatMap(acceptMagicDNS)
+    }
+
+    /// 纯函数（自测用）：是 MagicDNS 名字就返回去掉末尾点、转小写的写法
+    static func acceptMagicDNS(_ raw: String) -> String? {
+        var name = raw.lowercased()
+        if name.hasSuffix(".") { name.removeLast() }
+        guard name.hasSuffix(".ts.net"), name.count > ".ts.net".count,
+              name.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == ".") }) else { return nil }
+        return name
+    }
+
+    private static func reverseLookup(_ ip: String) -> String? {
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        guard inet_pton(AF_INET, ip, &addr.sin_addr) == 1 else { return nil }
+        var buffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+        let r = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getnameinfo($0, socklen_t(MemoryLayout<sockaddr_in>.size), &buffer, socklen_t(buffer.count), nil, 0, NI_NAMEREQD)
+            }
+        }
+        return r == 0 ? String(cString: buffer) : nil
+    }
+
+    /// Tailscale 的命令行：独立版 / App Store 版的 App 本体就是命令行，Homebrew 装的在 bin 里
+    private static let tailscaleCLIPaths = ["/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+                                            "/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale"]
+    private static let cliTimeout: TimeInterval = 3
+
+    private static func tailscaleCLISelfName() -> String? {
+        guard let path = tailscaleCLIPaths.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else { return nil }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: path)
+        process.arguments = ["status", "--json", "--self", "--peers=false"]
+        let out = Pipe()
+        process.standardOutput = out
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() } catch { return nil }
+        let deadline = Date().addingTimeInterval(cliTimeout)
+        while process.isRunning, Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
+        if process.isRunning { process.terminate(); return nil }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let me = json["Self"] as? [String: Any] else { return nil }
+        return me["DNSName"] as? String
     }
 
     /// Tailscale：IPv4 在 100.64.0.0/10（CGNAT），IPv6 在 fd7a:115c:a1e0::/48
@@ -211,6 +270,9 @@ final class NetworkGateway: @unchecked Sendable {
     private var conns: [UUID: Conn] = [:]
     private var bans: [String: Date] = [:]
     private var interfaceTypes: [String: NWInterface.InterfaceType] = [:]
+    /// Tailscale IPv4 → MagicDNS 名字（nil = 查过、没有）。查一次就记住，地址变了才再查
+    private var magicDNSNames: [String: String?] = [:]
+    private var magicDNSLookups: Set<String> = []
     private var generation = 0
     private var portRetries = 0
 
@@ -347,7 +409,6 @@ final class NetworkGateway: @unchecked Sendable {
             }
         }
         made.start(queue: queue)
-        startTimer()
     }
 
     /// 监听没起来：端口被占了就换一个（存起来），最多 5 次
@@ -382,14 +443,40 @@ final class NetworkGateway: @unchecked Sendable {
     }
 
     func refreshAddresses() {
-        let fresh = NetworkAddresses.current(interfaceTypes: interfaceTypes)
+        var fresh = NetworkAddresses.current(interfaceTypes: interfaceTypes)
+        for i in fresh.indices where fresh[i].kind == .tailscale && !fresh[i].isIPv6 {
+            let ip = fresh[i].host
+            if let known = magicDNSNames[ip] {
+                fresh[i].dnsName = known
+            } else {
+                lookUpMagicDNS(ip)
+            }
+        }
         guard fresh != addresses else { return }
         addresses = fresh
         onAddressesChanged?()
     }
 
+    /// 后台查 MagicDNS 名字（反查 DNS / 跑命令行都会阻塞），查完回 queue 记下、再刷新一次地址
+    private func lookUpMagicDNS(_ ip: String) {
+        guard magicDNSLookups.insert(ip).inserted else { return }
+        let queue = self.queue
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let name = NetworkAddresses.magicDNSName(for: ip)
+            queue.async {
+                guard let self else { return }
+                self.magicDNSLookups.remove(ip)
+                self.magicDNSNames[ip] = .some(name)
+                self.log("tailscale: \(ip) -> \(name ?? "no MagicDNS name")")
+                self.refreshAddresses()
+            }
+        }
+    }
+
+    /// 只在有连接时转（检查握手期限和空闲超时）；连接都关了就停，没人连时主线程不再每秒被叫醒 4 次。
+    /// 封禁过期由 isBanned 按时间判断，不靠这个表清理
     private func startTimer() {
-        timer?.cancel()
+        guard timer == nil else { return }
         let t = DispatchSource.makeTimerSource(queue: queue)
         t.schedule(deadline: .now() + 0.25, repeating: 0.25)
         t.setEventHandler { [weak self] in self?.tick() }
@@ -406,6 +493,10 @@ final class NetworkGateway: @unchecked Sendable {
             } else if now.timeIntervalSince(c.lastVerified) > idleTimeout {
                 close(c, "idle for \(Int(idleTimeout))s")
             }
+        }
+        if conns.isEmpty {
+            timer?.cancel()
+            timer = nil
         }
     }
 
@@ -445,6 +536,7 @@ final class NetworkGateway: @unchecked Sendable {
         }
         let c = Conn(nw: nw, ip: ip)
         conns[c.id] = c
+        startTimer()
         nw.stateUpdateHandler = { [weak self, weak c] state in
             guard let self, let c else { return }
             switch state {

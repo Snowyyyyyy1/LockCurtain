@@ -87,8 +87,10 @@ final class RuleEngine {
 
     private func tick() {
         guard store.rules.contains(where: \.enabled) else { trigger = RuleTrigger(); return }
+        // 锁屏时 step 不看事实也不改状态（frozen 直接返回），先判断就省掉一次主线程的进程表、电源断言扫描
+        guard !sessionLocked() else { return }
         let facts = SystemFacts.collect(for: store.rules)
-        let fired = trigger.step(store.rules, facts, frozen: sessionLocked())
+        let fired = trigger.step(store.rules, facts)
         if let r = fired.first {
             NSLog("rule fired: %@", r.name)
             fire(r)

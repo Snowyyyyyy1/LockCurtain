@@ -326,8 +326,9 @@ enum NoIdentifyPolicy {
 /// 挂起的 connect() 系统不会让它超时：卡住了（蓝牙栈的毛病）就一直卡着，而 pendKnown / 健康检查 / 扫描都跳过已经在连的标识。
 /// 挂了太久，或者扫到它正在广播、却还卡在「在连」：取消、重新连。
 enum PendingConnectPolicy {
-    /// 挂起这么久还没连上：重挂一次
-    static let maxPending: TimeInterval = 60
+    /// 挂起这么久还没连上：重挂一次。手机回到附近时靠扫描兜底（扫到在广播却卡在连 10 秒就重挂），
+    /// 这里只防扫描也漏掉的卡死。以前是 60 秒：手机不在身边时每 90 秒取消重挂一次，6 天刷了 1,729 行（2026-12-17）
+    static let maxPending: TimeInterval = 600
     /// 扫到它在广播（就在附近、App 在跑），却还在连超过这么久：重挂
     static let maxPendingWhileAdvertising: TimeInterval = 10
 

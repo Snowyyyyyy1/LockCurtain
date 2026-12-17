@@ -200,6 +200,15 @@ final class BLECurtainLink: NSObject, CurtainLink {
     /// 「现在撤下」：等下一条问询；sentCounter = 已经发出去的 LiftNow 的计数，等 Mac 的结果
     private var pendingLift: (sentCounter: UInt64?, cont: CheckedContinuation<LiftOutcome, Never>)?
     private var liftTimeout: Task<Void, Never>?
+    /// 「现在撤下」和面容并行（prepareLift）：面容还在验时 lift-poll 已经发出，Mac 回的问询先把 nonce 存着不回答；
+    /// 面容通过后 liftNow 直接用它发 LiftNow，省掉面容之后的一来一回。Mac 只认 5 秒内的 nonce，存久了就不用
+    private var liftPreparedAt: Date?
+    private var preparedLiftNonce: (nonce: Data, receivedAt: Date)?
+    private static let preparedNonceMaxAge: TimeInterval = 3.5
+    /// prepareLift 发出的 lift-poll 还在路上：这么久之内 liftNow 不再发第二条
+    private static let preparedPollGrace: TimeInterval = 3
+    /// 准备状态最多留这么久（输密码也够）：面容通过后没走到 liftNow 时，之后的问询照常回答，不会一直被存着
+    private static let preparedLiftMaxAge: TimeInterval = 30
     /// Mac 说「撤下了」，等它的「开着」状态到了再告诉界面
     private var awaitingLiftOpen = false
     private static let liftLog = Logger(subsystem: "LockCurtainRemote", category: "lift")
@@ -365,7 +374,9 @@ final class BLECurtainLink: NSObject, CurtainLink {
         // 只有蓝牙（mac != nil && ready）；走网络时 activePath == .network，这里照样 .unavailable
         guard mac != nil, ready, isPaired, activePath == .bluetooth, snapshot.phase == .closed else { return .unavailable }
         finishLift(.unavailable)
-        Self.liftLog.info("lift-now requested; asking for a poll now")
+        let preparedAt = liftPreparedAt
+        let prepared = preparedLiftNonce
+        cancelPreparedLift()
         return await withCheckedContinuation { cont in
             pendingLift = (nil, cont)
             liftTimeout?.cancel()
@@ -375,8 +386,36 @@ final class BLECurtainLink: NSObject, CurtainLink {
                 Self.liftLog.info("lift-now timed out")
                 self?.finishLift(.timedOut)
             }
-            requestPollNow()
+            let now = Date()
+            if let prepared, now.timeIntervalSince(prepared.receivedAt) <= Self.preparedNonceMaxAge,
+               let reserved = PhoneKeychain.reserveNextCounter(),
+               let data = PairingCrypto.sealLiftNow(nonce: prepared.nonce, phoneID: PhoneKeychain.phoneID(),
+                                                    counter: reserved.counter, key: SymmetricKeyBox(reserved.record.key).key) {
+                pendingLift = (reserved.counter, cont)
+                Self.liftLog.info("lift-now requested; answering the poll kept during Face ID, counter \(reserved.counter)")
+                send(data)
+            } else if let preparedAt, prepared == nil, now.timeIntervalSince(preparedAt) <= Self.preparedPollGrace {
+                Self.liftLog.info("lift-now requested; the lift-poll sent during Face ID is still on its way")
+            } else {
+                Self.liftLog.info("lift-now requested; asking for a poll now")
+                requestPollNow()
+            }
         }
+    }
+
+    /// 面容 / 密码开始验的同时调：先把 lift-poll 发出去（只请 Mac 问一次，不撤任何东西）。
+    /// 面容不通过要调 cancelPreparedLift；LiftNow 只在 liftNow（面容通过后）里发
+    func prepareLift() {
+        guard mac != nil, ready, isPaired, activePath == .bluetooth, snapshot.phase == .closed else { return }
+        liftPreparedAt = Date()
+        preparedLiftNonce = nil
+        Self.liftLog.info("lift prepared during Face ID; asking for a poll now")
+        requestPollNow()
+    }
+
+    func cancelPreparedLift() {
+        liftPreparedAt = nil
+        preparedLiftNonce = nil
     }
 
     /// 签名的 lift-poll，不等收据：新电脑收到就读 RSSI、马上发一条 Poll（不用等它 2 秒一次的那条）；
@@ -813,6 +852,21 @@ final class BLECurtainLink: NSObject, CurtainLink {
         return "name:" + trimmed
     }
 
+    /// 电脑已经订阅着发件箱、却先写进来了（后台时订阅事件没把 App 叫醒，见 Mac 端 scheduleIdentifyNudge）：
+    /// 照「订阅上了」处理——记下这台电脑、开始确认。之后这条写入若是验过签名的消息，noteVerifiedFromMac 马上标记连上
+    private func adoptSubscribedComputer(_ central: CBCentral) {
+        guard isPaired, !replacing, mac == nil,
+              outbox?.subscribedCentrals?.contains(where: { $0.identifier == central.identifier }) == true else { return }
+        Self.linkLog.info("computer wrote before its subscription was seen: adopting it")
+        mac = central
+        macEverSubscribed = true
+        ready = false
+        sentNameThisLink = false
+        pendingTried[central.identifier] = nil
+        assembler.reset()
+        startConfirmLink(reason: "write before subscribe")
+    }
+
     /// 收到 Mac 验过签名的消息（收据 / 状态 / 问询）：它一定认得我们，算已连上
     private func noteVerifiedFromMac(_ what: String) {
         guard isPaired, mac != nil, !ready else { return }
@@ -1174,6 +1228,13 @@ final class BLECurtainLink: NSObject, CurtainLink {
             return
         }
         noteVerifiedFromMac("poll")
+        // 面容还在验：这条问询先不回答，nonce 留给面容通过后的 LiftNow（不回答的 nonce 到点就在 Mac 那边作废）
+        if let at = liftPreparedAt, Date().timeIntervalSince(at) > Self.preparedLiftMaxAge { cancelPreparedLift() }
+        if pendingLift == nil, liftPreparedAt != nil {
+            preparedLiftNonce = (nonce, Date())
+            Self.liftLog.info("poll kept for lift-now while Face ID runs")
+            return
+        }
         guard let reserved = PhoneKeychain.reserveNextCounter() else { return }
         let key = SymmetricKeyBox(reserved.record.key).key
         // 「现在撤下」不看「走近撤下」开关
@@ -1575,6 +1636,7 @@ extension BLECurtainLink: @preconcurrency CBPeripheralManagerDelegate {
 
     /// 蓝牙重置 / 关掉：系统已经把服务和订阅都扔了。本地全清：服务、电脑、待发、等着的回执都马上了结
     private func resetForBluetoothLoss() {
+        cancelPreparedLift()
         serviceState = .none
         restoredServiceValid = false
         outbox = nil
@@ -1605,10 +1667,11 @@ extension BLECurtainLink: @preconcurrency CBPeripheralManagerDelegate {
     }
 
     /// 系统把 App 叫回来时（状态恢复），把之前加过的服务和订阅着的 Mac 接回来
+    /// 恢复回来的状态里没有我们的服务时也不能直接返回：系统可能还留着上次的（溢出区）广播，GATT 里却没有服务，
+    /// 电脑连上来只看到「service not found」，一直撤不了幕布（2026-12-17 实测）。照样标记要广播，poweredOn 时重加服务
     func peripheralManager(_ peripheral: CBPeripheralManager, willRestoreState dict: [String: Any]) {
-        guard let services = dict[CBPeripheralManagerRestoredStateServicesKey] as? [CBMutableService],
-              let service = services.first(where: { $0.uuid == Identity.service }) else { return }
-        for characteristic in service.characteristics ?? [] {
+        let services = dict[CBPeripheralManagerRestoredStateServicesKey] as? [CBMutableService] ?? []
+        for characteristic in services.first(where: { $0.uuid == Identity.service })?.characteristics ?? [] {
             guard let c = characteristic as? CBMutableCharacteristic else { continue }
             if c.uuid == Identity.outbox { outbox = c }
             if c.uuid == Identity.inbox { inbox = c }
@@ -1801,6 +1864,7 @@ extension BLECurtainLink: @preconcurrency CBPeripheralManagerDelegate {
             } else if let side = sideCentrals[from] {
                 if let message = side.assembler.feed(chunk) { receiveSide(message, from: request.central) }
             } else if mac == nil || from == mac?.identifier {
+                if mac == nil { adoptSubscribedComputer(request.central) }
                 if let message = assembler.feed(chunk) { receive(message, from: request.central) }
             }
             // 别的电脑写进来的：不理

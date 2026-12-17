@@ -127,6 +127,19 @@ final class LockCurtainAppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         TerminationNotice.refresh()
+        // 系统为蓝牙状态恢复在后台拉起进程（没有界面）：CoreBluetooth 要求在这里就用同一个恢复标识建好外设管理器，
+        // 不能指望 SwiftUI 在后台也把 AppModel 建出来。建在 CurtainLinkHub 里，之后 AppModel / 快捷指令拿到的还是它。
+        // 只在恢复拉起时做：那时一定是之前真的广播过（演示 / 预览不会走到这里）
+        if launchOptions?[.bluetoothPeripherals] != nil {
+            MainActor.assumeIsolated {
+                let paired = PhoneKeychain.loadLink() != nil
+                let link = CurtainLinkHub.obtain(paired: paired,
+                                                 macName: paired ? UserDefaults.standard.string(forKey: "lc.macName") : nil)
+                if paired { link.activate() } else { link.activateForPendingUnpair() }
+                Logger(subsystem: "LockCurtainRemote", category: "link")
+                    .info("launched for bluetooth restoration (paired \(paired))")
+            }
+        }
         activeObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
         ) { _ in

@@ -64,8 +64,15 @@ final class MemoryPairingStore: PairingRecordStore {
 }
 
 /// 钥匙串：通用密码，service = "<bundle id>.pairing"，account = phoneID
+///
+/// 写穿缓存：读先查内存，写和删先落钥匙串、成功了才改内存。钥匙串仍是唯一的真相，缓存只省掉重复的同步 IPC——
+/// 扫描时每个广播包都要问一次 isPaired，幕布盖着时每 2 秒的问询回答要读、写一次计数（以前每次都是 SecItemCopyMatching）。
+/// 只在主线程用（PhonePairing 和 NetworkGateway 都跑在主队列）。在「钥匙串访问」里手动删掉的记录要重启 App 才认
 final class KeychainPairingStore: PairingRecordStore {
     let service: String
+    private var records: [UUID: PairingRecord] = [:]
+    /// nil = 还没从钥匙串列过一次
+    private var phoneIDs: Set<UUID>?
 
     init(service: String = (Bundle.main.bundleIdentifier ?? "dev.local.lockcurtain") + ".pairing") {
         self.service = service
@@ -78,30 +85,46 @@ final class KeychainPairingStore: PairingRecordStore {
     }
 
     func load(_ phoneID: UUID) -> PairingRecord? {
+        if let cached = records[phoneID] { return cached }
         var q = query(phoneID)
         q[kSecReturnData as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne
         var out: CFTypeRef?
-        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let data = out as? Data else { return nil }
-        return PairingRecord(decoding: data)
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let data = out as? Data,
+              let record = PairingRecord(decoding: data) else { return nil }
+        records[phoneID] = record
+        return record
     }
 
     func save(_ record: PairingRecord, for phoneID: UUID) -> Bool {
         let data = record.encoded()
         let status = SecItemUpdate(query(phoneID) as CFDictionary, [kSecValueData as String: data] as CFDictionary)
-        if status == errSecSuccess { return true }
-        guard status == errSecItemNotFound else { return false }
-        var add = query(phoneID)
-        add[kSecValueData as String] = data
-        add[kSecAttrLabel as String] = "LockCurtain 手机配对"
-        return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
+        if status != errSecSuccess {
+            guard status == errSecItemNotFound else { return false }
+            var add = query(phoneID)
+            add[kSecValueData as String] = data
+            add[kSecAttrLabel as String] = "LockCurtain 手机配对"
+            guard SecItemAdd(add as CFDictionary, nil) == errSecSuccess else { return false }
+        }
+        records[phoneID] = record
+        phoneIDs?.insert(phoneID)
+        return true
     }
 
     func delete(_ phoneID: UUID) {
         SecItemDelete(query(phoneID) as CFDictionary)
+        records[phoneID] = nil
+        phoneIDs?.remove(phoneID)
     }
 
     func allPhoneIDs() -> [UUID] {
+        if let phoneIDs { return Array(phoneIDs) }
+        let ids = Set(listPhoneIDs())
+        phoneIDs = ids
+        return Array(ids)
+    }
+
+    private func listPhoneIDs() -> [UUID] {
         let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
                                 kSecAttrService as String: service,
                                 kSecReturnAttributes as String: true,

@@ -660,6 +660,12 @@ do {
     expect(c("2409:8a00::1%en0", "en0", v6: true, type: .wifi)?.host == "2409:8a00::1", "地址：IPv6 的 %网卡 后缀去掉")
     expect(c("2409:8a00::1", "en0", v6: true, type: .wifi)?.text(port: 49300) == "[2409:8a00::1]:49300"
            && c("192.168.1.20", "en0", type: .wifi)?.text(port: 49300) == "192.168.1.20:49300", "地址：IPv6 包方括号，IPv4 不包")
+    var named = c("100.101.102.103", "utun4")
+    named?.dnsName = "mac.tail1234.ts.net"
+    expect(named?.text(port: 49300) == "mac.tail1234.ts.net:49300", "地址：有 MagicDNS 名字时给名字:端口")
+    expect(NetworkAddresses.acceptMagicDNS("Mac.Tail1234.ts.net.") == "mac.tail1234.ts.net"
+           && NetworkAddresses.acceptMagicDNS("mac.lan") == nil && NetworkAddresses.acceptMagicDNS(".ts.net") == nil
+           && NetworkAddresses.acceptMagicDNS("a b.ts.net") == nil, "地址：只认 .ts.net 的名字，去掉末尾的点")
     expect(E.Kind.wifi.label == "Wi-Fi" && E.Kind.ethernet.label == "以太网" && E.Kind.tailscale.label == "Tailscale" && E.Kind.other.label == "其他", "地址：四个标签")
     let live = NetworkAddresses.current()
     expect(live.allSatisfy { !$0.host.hasPrefix("127.") && !$0.host.hasPrefix("169.254.") && !$0.host.lowercased().hasPrefix("fe80") && $0.interface != "lo0" },

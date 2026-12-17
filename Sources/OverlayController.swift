@@ -815,7 +815,7 @@ final class OverlayController {
     /// 中间的图案（CurtainArt.swift），设置里可换。dimmed：这块屏被调到 0 亮度，图案停住
     private func buildArt(_ art: CurtainArt, center: CGPoint, dimmed: Bool) -> NSView {
         let v = NSHostingView(rootView: CurtainArtView(art: art, center: center, dimmed: dimmed,
-                                                       isAway: mode == .away, activity: artActivity))
+                                                       idleThrottle: mode != .preview, activity: artActivity))
         v.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             v.widthAnchor.constraint(equalToConstant: art.size),

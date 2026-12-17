@@ -209,7 +209,7 @@ internal sealed class PhoneLink
         public bool ViaKnown;
         /// 上一次记进 LiftGate 的广播包时间，防止同一批旧广播被重复算成多个 RSSI 样本
         public DateTime LastSampledAdvertAt;
-        /// 手机本次盖幕布期间报过「走近撤下关闭（Off）」：不读 RSSI，仅每 120 秒轻探一次兼容老版本手机
+        /// 手机本次盖幕布期间报过「走近撤下关闭（Off）」：RSSI 照采，问询降到每 120 秒轻探一次兼容老版本手机
         public bool AutoLiftOff;
         public DateTime LastOffProbeAt;
         /// 收到 lift-poll 但新鲜 RSSI 样本不足 3 个：等新广播凑齐 3 个样本再发 Poll（最多等 1.5 秒）
@@ -1384,12 +1384,13 @@ internal sealed class PhoneLink
         var now = DateTime.UtcNow;
         foreach (var peer in peers.Values.Where(p => p.Subscribed && !p.Closed).ToList())
         {
-            // 「走近撤下」开着时每 2 秒采样+问询；报过关闭后不采 RSSI，仅每 120 秒轻探一次兼容老手机
+            // 每 2 秒都采 RSSI（取缓存的广播 RSSI，不写手机）：「走近撤下」关着时也采，lift-poll 来时样本已齐，
+            // 不用等新广播凑（和 Mac 一致，2026-12-17）。问询开着时每 2 秒一次，报过关闭后每 120 秒轻探一次兼容老手机
             if (curtainClosed)
             {
+                SampleRssi(peer, now);
                 if (!peer.AutoLiftOff)
                 {
-                    SampleRssi(peer, now);
                     Poll(peer);
                 }
                 else if (now - peer.LastOffProbeAt >= AutoLiftOffProbeInterval)
@@ -1741,7 +1742,7 @@ internal sealed class PhoneLink
                     if (!peer.AutoLiftOff)
                     {
                         peer.AutoLiftOff = true;
-                        PhoneLog.Write($"lift: auto-lift off on {Who(id)}; switching to 120s probe without RSSI");
+                        PhoneLog.Write($"lift: auto-lift off on {Who(id)}; RSSI every 2s, poll every 120s");
                     }
                 }
                 else if (peer.AutoLiftOff)

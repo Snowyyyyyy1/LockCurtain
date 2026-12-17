@@ -202,10 +202,16 @@ protocol CurtainLink: AnyObject {
 
     /// 用户在设置里把「走近撤下」重新打开时通知链路：若幕布盖着且蓝牙连着，立刻催一次 Poll 让电脑恢复自动轮询
     func notifyLiftOnApproachEnabled()
+
+    /// 「现在撤下」要先过面容：开始验的同时调，让链路先把 lift-poll 发出去（不撤任何东西）；面容不通过调 cancelPreparedLift
+    func prepareLift()
+    func cancelPreparedLift()
 }
 
 extension CurtainLink {
     func notifyLiftOnApproachEnabled() {}
+    func prepareLift() {}
+    func cancelPreparedLift() {}
 }
 
 #if DEBUG

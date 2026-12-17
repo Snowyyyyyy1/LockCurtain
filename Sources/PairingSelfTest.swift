@@ -1033,11 +1033,11 @@ enum ReconnectTests {
                && missLimiter.allow(mid, holding: false, interval: 3, at: t0.addingTimeInterval(4)),
                "没有服务：退避到点（不在退避里）照常马上连")
 
-        // 挂起的连接：60 秒还没连上就重挂；扫到它在广播却还在连 10 秒以上也重挂
-        expect(!PendingConnectPolicy.isStale(pendingSince: t0, discovered: false, at: t0.addingTimeInterval(59)),
-               "挂起的连接：不到 60 秒不动")
-        expect(PendingConnectPolicy.isStale(pendingSince: t0, discovered: false, at: t0.addingTimeInterval(61)),
-               "挂起的连接：超过 60 秒取消重挂")
+        // 挂起的连接：10 分钟还没连上就重挂；扫到它在广播却还在连 10 秒以上也重挂
+        expect(!PendingConnectPolicy.isStale(pendingSince: t0, discovered: false, at: t0.addingTimeInterval(599)),
+               "挂起的连接：不到 10 分钟不动")
+        expect(PendingConnectPolicy.isStale(pendingSince: t0, discovered: false, at: t0.addingTimeInterval(601)),
+               "挂起的连接：超过 10 分钟取消重挂")
         expect(!PendingConnectPolicy.isStale(pendingSince: t0, discovered: true, at: t0.addingTimeInterval(9))
                && PendingConnectPolicy.isStale(pendingSince: t0, discovered: true, at: t0.addingTimeInterval(11)),
                "挂起的连接：扫到在广播、卡在连超过 10 秒就重挂")
