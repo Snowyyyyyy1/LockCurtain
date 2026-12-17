@@ -1,0 +1,319 @@
+// OwnerProfileStore.swift —— 主人面部特征模板持久化（仅存 L2 归一化向量，0600 权限，不存原始图像）
+
+import Foundation
+import Security
+
+// ==============================================================================
+// MARK: - 模板与档案数据模型
+// ==============================================================================
+
+/// 模板角色：主模板（正面常驻）与辅助模板（眼镜、微侧脸、弱光等）
+public enum FaceTemplateRole: String, Codable, Sendable, Equatable {
+    case primary
+    case alternate
+}
+
+/// 单条主人人脸特征模板（仅存 L2 归一化向量，绝不含原始图像）
+public struct FaceTemplate: Codable, Sendable, Equatable, Identifiable {
+    public let id: UUID
+    public var role: FaceTemplateRole
+    public var label: String
+    public let embedding: [Float]
+    public let captureQuality: Float
+    public let modelIdentifier: String
+    public let createdAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        role: FaceTemplateRole,
+        label: String,
+        embedding: [Float],
+        captureQuality: Float,
+        modelIdentifier: String,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.role = role
+        self.label = label
+        self.embedding = embedding
+        self.captureQuality = captureQuality
+        self.modelIdentifier = modelIdentifier
+        self.createdAt = createdAt
+    }
+
+    public var referenceEmbedding: ReferenceEmbedding {
+        ReferenceEmbedding(id: id, label: label, vector: embedding)
+    }
+}
+
+/// 主人面部特征档案
+public struct OwnerFaceProfile: Codable, Sendable, Equatable {
+    public static let currentSchemaVersion = 1
+
+    public var schemaVersion: Int
+    public var ownerName: String
+    public var updatedAt: Date
+    public var templates: [FaceTemplate]
+
+    public init(
+        schemaVersion: Int = currentSchemaVersion,
+        ownerName: String = "Owner",
+        updatedAt: Date = Date(),
+        templates: [FaceTemplate] = []
+    ) {
+        self.schemaVersion = schemaVersion
+        self.ownerName = ownerName
+        self.updatedAt = updatedAt
+        self.templates = templates
+    }
+}
+
+// ==============================================================================
+// MARK: - 存储后端与错误定义
+// ==============================================================================
+
+public enum OwnerProfileStoreError: Error, LocalizedError {
+    case invalidEmbedding
+    case dimensionMismatch(expected: Int, actual: Int)
+    case keychainFailure(OSStatus)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidEmbedding:
+            return "特征向量为空或范数为零，无法写入主人档案"
+        case .dimensionMismatch(let expected, let actual):
+            return "特征向量维度不一致：已有模板为 \(expected) 维，新模板为 \(actual) 维"
+        case .keychainFailure(let status):
+            return "Keychain 读写失败 (OSStatus=\(status))"
+        }
+    }
+}
+
+/// 持久化后端选择：默认落盘到 ~/Library/Application Support/LockCurtain/（0600 权限），亦支持 Keychain
+public enum OwnerProfileStorageBackend: Sendable, Equatable {
+    case file(URL)
+    case keychain(service: String, account: String)
+
+    /// 遵循 LockCurtain 既有约定：正式版存 LockCurtain/，调试版存 LockCurtain Debug/
+    public static func defaultApplicationSupportFile(
+        fileName: String = "owner-face-profile.json"
+    ) -> OwnerProfileStorageBackend {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let isDebug = Bundle.main.bundleIdentifier?.hasSuffix(".debug") == true
+        let folderName = isDebug ? "LockCurtain Debug" : "LockCurtain"
+        let url = base
+            .appendingPathComponent(folderName, isDirectory: true)
+            .appendingPathComponent(fileName)
+        return .file(url)
+    }
+}
+
+// ==============================================================================
+// MARK: - OwnerProfileStore
+// ==============================================================================
+
+/// 线程安全的主人面部特征模板库
+public final class OwnerProfileStore {
+    public let backend: OwnerProfileStorageBackend
+    private let lock = NSLock()
+    private var cachedProfile: OwnerFaceProfile
+
+    public init(backend: OwnerProfileStorageBackend = .defaultApplicationSupportFile()) throws {
+        self.backend = backend
+        self.cachedProfile = OwnerFaceProfile()
+        if let loaded = try loadFromBackend() {
+            self.cachedProfile = loaded
+        }
+    }
+
+    /// 当前档案快照
+    public var profile: OwnerFaceProfile {
+        lock.lock()
+        defer { lock.unlock() }
+        return cachedProfile
+    }
+
+    /// 是否已录入至少一条可用模板
+    public var hasTemplates: Bool {
+        !profile.templates.isEmpty
+    }
+
+    /// 返回可用于 FaceEmbedder 比对的模板列表（若指定 modelIdentifier 则按模型过滤）
+    public func referenceEmbeddings(matchingModel modelIdentifier: String? = nil) -> [ReferenceEmbedding] {
+        let current = profile.templates
+        let filtered: [FaceTemplate]
+        if let modelIdentifier {
+            filtered = current.filter { $0.modelIdentifier == modelIdentifier }
+        } else {
+            filtered = current
+        }
+        return filtered.map(\.referenceEmbedding)
+    }
+
+    /// 录入一条新模板（自动做 L2 归一化；若 role == .primary 则替换已有 primary 模板）
+    @discardableResult
+    public func addTemplate(
+        embedding: [Float],
+        role: FaceTemplateRole,
+        label: String,
+        captureQuality: Float = 1.0,
+        modelIdentifier: String = "w600k_mbf_v1",
+        ownerName: String? = nil
+    ) throws -> FaceTemplate {
+        guard let normalized = FaceEmbedder.l2Normalize(embedding) else {
+            throw OwnerProfileStoreError.invalidEmbedding
+        }
+
+        lock.lock()
+        defer { lock.unlock() }
+
+        if let existingSameModel = cachedProfile.templates.first(where: { $0.modelIdentifier == modelIdentifier }),
+           existingSameModel.embedding.count != normalized.count {
+            throw OwnerProfileStoreError.dimensionMismatch(
+                expected: existingSameModel.embedding.count,
+                actual: normalized.count
+            )
+        }
+
+        let template = FaceTemplate(
+            role: role,
+            label: label,
+            embedding: normalized,
+            captureQuality: captureQuality,
+            modelIdentifier: modelIdentifier
+        )
+
+        if let ownerName, !ownerName.isEmpty {
+            cachedProfile.ownerName = ownerName
+        }
+
+        if role == .primary {
+            cachedProfile.templates.removeAll { $0.role == .primary && $0.modelIdentifier == modelIdentifier }
+            cachedProfile.templates.insert(template, at: 0)
+        } else {
+            cachedProfile.templates.append(template)
+        }
+        cachedProfile.updatedAt = Date()
+
+        try saveToBackendLocked(cachedProfile)
+        return template
+    }
+
+    /// 删除指定模板
+    public func removeTemplate(id: UUID) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        cachedProfile.templates.removeAll { $0.id == id }
+        cachedProfile.updatedAt = Date()
+        try saveToBackendLocked(cachedProfile)
+    }
+
+    /// 清空全部模板并移除持久化记录
+    public func clearAll() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        cachedProfile = OwnerFaceProfile()
+        try deleteFromBackendLocked()
+    }
+
+    /// 从存储后端重新加载
+    public func reload() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        cachedProfile = try loadFromBackend() ?? OwnerFaceProfile()
+    }
+
+    // --------------------------------------------------------------------------
+    // MARK: - 持久化后端读写
+    // --------------------------------------------------------------------------
+
+    private func loadFromBackend() throws -> OwnerFaceProfile? {
+        let data: Data?
+        switch backend {
+        case .file(let url):
+            guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+            data = try Data(contentsOf: url)
+        case .keychain(let service, let account):
+            data = try readKeychain(service: service, account: account)
+        }
+        guard let raw = data else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try decoder.decode(OwnerFaceProfile.self, from: raw)
+    }
+
+    private func saveToBackendLocked(_ profile: OwnerFaceProfile) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(profile)
+
+        switch backend {
+        case .file(let url):
+            let dir = url.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try data.write(to: url, options: [.atomic])
+            // 仅当前用户可读写（0600），防止本机其他用户读取主人面部特征向量
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        case .keychain(let service, let account):
+            try writeKeychain(data, service: service, account: account)
+        }
+    }
+
+    private func deleteFromBackendLocked() throws {
+        switch backend {
+        case .file(let url):
+            if FileManager.default.fileExists(atPath: url.path) {
+                try FileManager.default.removeItem(at: url)
+            }
+        case .keychain(let service, let account):
+            let query: [CFString: Any] = [
+                kSecClass: kSecClassGenericPassword,
+                kSecAttrService: service,
+                kSecAttrAccount: account,
+            ]
+            let status = SecItemDelete(query as CFDictionary)
+            if status != errSecSuccess && status != errSecItemNotFound {
+                throw OwnerProfileStoreError.keychainFailure(status)
+            }
+        }
+    }
+
+    private func readKeychain(service: String, account: String) throws -> Data? {
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service,
+            kSecAttrAccount: account,
+            kSecReturnData: true,
+            kSecMatchLimit: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess else {
+            throw OwnerProfileStoreError.keychainFailure(status)
+        }
+        return item as? Data
+    }
+
+    private func writeKeychain(_ data: Data, service: String, account: String) throws {
+        let baseQuery: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service,
+            kSecAttrAccount: account,
+        ]
+        let attrs: [CFString: Any] = [kSecValueData: data]
+        let updateStatus = SecItemUpdate(baseQuery as CFDictionary, attrs as CFDictionary)
+        if updateStatus == errSecSuccess { return }
+        if updateStatus != errSecItemNotFound {
+            throw OwnerProfileStoreError.keychainFailure(updateStatus)
+        }
+        var addQuery = baseQuery
+        addQuery[kSecValueData] = data
+        addQuery[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        guard addStatus == errSecSuccess else {
+            throw OwnerProfileStoreError.keychainFailure(addStatus)
+        }
+    }
+}

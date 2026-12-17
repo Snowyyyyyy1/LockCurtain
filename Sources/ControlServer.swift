@@ -7,13 +7,22 @@
 // 远程控制（SSH、快捷指令「通过 SSH 运行脚本」）都在外面调命令行。
 //
 // 协议：一行命令进，一行 JSON 出。
-//   away     进入离开模式
-//   preview  显示预览遮罩
-//   hide     撤遮罩；离开模式下先锁屏再撤 —— 任何命令都不会露出已解锁的桌面
-//   status   查询状态
-//   settings 打开设置窗口（菜单栏和 Dock 图标都隐藏时的另一个入口）
+//   away          进入离开模式
+//   preview       显示预览遮罩
+//   guard-on      开启视觉防偷窥（需已录入主人面容并授予摄像头权限）
+//   guard-off     关闭视觉防偷窥并停止摄像头
+//   enroll-owner  异步采样 5 帧录入主人正面面容模板（仅存特征向量）
+//   clear-owner   清除已录入的主人面容模板并关闭视觉防偷窥
+//   peek-on       开启防偷窥实时模糊（手动联调）
+//   peek-off      关闭防偷窥实时模糊（手动联调）
+//   peek-pause    临时暂停防偷窥 15 分钟
+//   peek-resume   恢复防偷窥监控
+//   peek-clear-on / peek-clear-off  模拟按住/松开临时清晰窥屏快捷键
+//   hide          撤遮罩；离开模式下先锁屏再撤 —— 任何命令都不会露出已解锁的桌面
+//   status        查询状态（包含防偷窥视觉状态、模板数、最近匹配分与人数）
+//   settings      打开设置窗口（菜单栏和 Dock 图标都隐藏时的另一个入口）
 //
-// 命令行：LockCurtain --send <命令>。away / preview / settings 在 App 没运行时会先拉起它。
+// 命令行：LockCurtain --send <命令>。away / preview / settings / peek-on / guard-on / enroll-owner 在 App 没运行时会先拉起它。
 
 import AppKit
 
@@ -155,8 +164,8 @@ enum ControlClient {
     static func send(_ cmd: String) -> Int32 {
         var fd = ControlSocket.connect()
         if fd == nil {
-            guard ["away", "preview", "settings"].contains(cmd) else {
-                // 没在运行：status / hide 不用拉起
+            guard ["away", "preview", "settings", "peek-on", "guard-on", "enroll-owner", "enroll-owner-alt"].contains(cmd) else {
+                // 没在运行：status / hide / peek-off / guard-off / clear-owner 不用拉起
                 print(ControlSocket.json(["ok": true, "running": false]))
                 return 0
             }
@@ -178,7 +187,8 @@ enum ControlClient {
             return 1
         }
         ControlSocket.writeAll(fd, cmd + "\n")
-        let reply = ControlSocket.readLine(fd, timeout: 10)     // hide 可能要等锁屏界面出来，最多约 6.5 秒
+        let readTimeout = cmd.hasPrefix("enroll-owner") ? 45 : 10
+        let reply = ControlSocket.readLine(fd, timeout: readTimeout)     // hide 最长 ~6.5s；enroll-owner 采样最多 ~30s
         close(fd)
         print(reply.isEmpty ? ControlSocket.json(["ok": false, "error": "没有收到回复"]) : reply)
         let ok = (try? JSONSerialization.jsonObject(with: Data(reply.utf8)) as? [String: Any])?["ok"] as? Bool

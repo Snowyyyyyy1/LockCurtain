@@ -10,3 +10,13 @@ dist/
 iPhone/.airbuild/artifacts/
 iPhone/build/
 iPhone/.dd/
+
+# CoreML / ONNX 人脸识别大权重（由 scripts/fetch-face-model.sh 一键获取并编译）
+Models/*.mlmodelc/
+Models/*.mlpackage/
+Models/*.mlmodel
+Models/*.onnx
+Models/*.zip
+Models/*.pt
+Tools/vision-guard-bench/.build/
+Tools/vision-guard-bench/vision-guard-bench

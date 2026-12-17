@@ -66,6 +66,17 @@ rm -rf "$APP/Contents/Frameworks/Sparkle.framework"
 ditto "$SPARKLE/Sparkle.framework" "$APP/Contents/Frameworks/Sparkle.framework"
 rm -rf "$APP/Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices" "$APP/Contents/Frameworks/Sparkle.framework/XPCServices"
 
+# 打包端侧 2D 人脸识别 CoreML 模型（可选；缺失时打印提示但不中断纯幕布编译）
+FACE_MODEL_SRC="Models/FaceEmbedder_w600k_mbf.mlmodelc"
+FACE_MODEL_DST="$APP/Contents/Resources/FaceEmbedder_w600k_mbf.mlmodelc"
+rm -rf "$FACE_MODEL_DST"
+if [ -d "$FACE_MODEL_SRC" ]; then
+  ditto "$FACE_MODEL_SRC" "$FACE_MODEL_DST"
+  echo "  已打包模型: $FACE_MODEL_DST"
+else
+  echo "  提示: 未找到 $FACE_MODEL_SRC（视觉防偷窥需要该模型），请运行 ./scripts/fetch-face-model.sh"
+fi
+
 if [ -n "${LOCKCURTAIN_EDDSA_PUBLIC_KEY:-}" ]; then
   UPDATE_KEYS="<key>SUPublicEDKey</key>              <string>$LOCKCURTAIN_EDDSA_PUBLIC_KEY</string>"
 else
@@ -97,6 +108,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <string>LockCurtain 用蓝牙和你的 iPhone 配对，让手机能盖上幕布、解锁。</string>
     <key>NSScreenCaptureUsageDescription</key>
     <string>LockCurtain 需要屏幕录制权限来读取当前壁纸，用于绘制遮罩背景。</string>
+    <key>NSCameraUsageDescription</key>
+    <string>LockCurtain 用前置摄像头在本地检测旁人看屏，画面仅在内存处理，不保存也不上传。</string>
     <key>SUFeedURL</key>                  <string>$FEED</string>
     <key>SUEnableAutomaticChecks</key>    <true/>
     <key>SUAllowsAutomaticUpdates</key>   <false/>
@@ -146,6 +159,6 @@ cat <<'USAGE'
   open LockCurtain.app                       # 运行；已在运行时再打开一次会弹出设置窗口
   open -n LockCurtain.app --args --status    # 查看系统权限（一次性进程）
   open -n LockCurtain.app --args --capture   # 抓取壁纸（一次性进程）
-  LockCurtain.app/Contents/MacOS/LockCurtain --send away|hide|status|settings
+  LockCurtain.app/Contents/MacOS/LockCurtain --send away|hide|guard-on|guard-off|enroll-owner|clear-owner|peek-on|peek-off|status|settings
   调试版（./build.sh --debug）把上面的 LockCurtain.app 换成 "LockCurtain Debug.app"
 USAGE

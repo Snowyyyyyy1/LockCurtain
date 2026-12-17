@@ -30,17 +30,14 @@ final class OverlayWindow: NSWindow {
     override func orderFrontRegardless() { super.orderFrontRegardless() }
 }
 
-/// 遮罩为什么显示：决定真人输入之后怎么撤
-enum CurtainMode {
-    case lock     // 系统真锁屏了，盖在锁屏上；真人输入 → 直接撤，露出系统锁屏
-    case preview  // 看效果 / 测试；真人输入 → 直接撤
-    case away     // 离开模式：盖在已解锁的桌面上让 agent 干活；真人输入 → 先锁屏再撤
-}
-
 @MainActor
-final class OverlayController {
+final class OverlayController: AntiPeepOverlaySink {
     private var windows: [NSWindow] = []
     private var wallpaperLayers: [CGDirectDisplayID: CALayer] = [:]
+    /// 防偷窥模式的每屏常驻窗口池（空闲时隐藏零开销，触发时零新建抖动）
+    private lazy var peekingPool = PeekingWindowPool(stealthEnabled: stealthEnabled, space: space)
+    /// 防偷窥常驻窗口池专用的多屏变更合并器，空闲与激活态均持续同步屏幕变化
+    private let peekingScreenCoalescer = ScreenChangeCoalescer()
     /// 当前显示模式，nil = 没显示
     private(set) var mode: CurtainMode? {
         didSet { if mode != oldValue { onModeChange?(mode) } }
@@ -49,6 +46,8 @@ final class OverlayController {
     var onModeChange: ((CurtainMode?) -> Void)?
     /// 没有辅助功能权限、拒绝盖上时（N2）：AppDelegate 弹提示
     var onMissingAccessibility: (() -> Void)?
+    /// 防偷窥模式被外部 hide() 或高优先级遮罩接管时回调，便于 AntiPeepCoordinator 同步状态
+    var onPeekingCleared: (() -> Void)?
 
     /// 离开模式 / 预览要辅助功能：没有它，按键和点击撤不下来
     static var canCover: Bool { AXIsProcessTrusted() }
@@ -109,20 +108,46 @@ final class OverlayController {
     private static let unlockIdleSeconds: TimeInterval = 60
 
     init() {
-        // 接拔显示器、改分辨率、外接屏休眠都会改变屏幕布局，遮罩要跟着重建
+        // 接拔显示器、改分辨率、外接屏休眠都会改变屏幕布局，遮罩与防偷窥常驻窗口池都要跟着同步
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
                                                object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.rebuildIfShowing() }
+            MainActor.assumeIsolated {
+                self?.rebuildIfShowing()
+                self?.syncPeekingPoolScreens()
+            }
         }
     }
 
-    /// 系统会连发好几次通知：合并成一次，布局没变就跳过
+    /// 启动时预热防偷窥每屏常驻窗口池（保持隐藏，零 GPU 采样开销），触发时无新建窗口抖动
+    func preparePeekingPool() {
+        peekingPool.prepare(screens: NSScreen.screens)
+        peekingScreenCoalescer.seed(Self.currentLayout())
+        NSLog("peeking pool prewarmed: %d windows (engine=%@)", peekingPool.windowCount, peekingPool.engineName)
+    }
+
+    /// 响应多屏变化，合并突发通知后原地更新或增删防偷窥窗口池
+    private func syncPeekingPoolScreens() {
+        peekingScreenCoalescer.notify(
+            layoutProvider: { Self.currentLayout() },
+            perform: { [weak self] change in
+                guard let self else { return }
+                let kind: String
+                if case .moved = change { kind = "moved" } else { kind = "rebuilt" }
+                NSLog("peeking pool screen layout %@ (%@)", kind, self.peekingScreenCoalescer.stats)
+                self.peekingPool.syncScreens(NSScreen.screens, change: change)
+                if self.mode == .peeking {
+                    self.publishPeekingWindowIDs()
+                }
+            })
+    }
+
+    /// 系统会连发好几次通知：合并成一次，布局没变就跳过（仅针对不透明遮罩窗口）
     private func rebuildIfShowing() {
-        guard mode != nil else { return }
+        guard let mode, mode != .peeking else { return }
         screenCoalescer.notify(
             layoutProvider: { Self.currentLayout() },
             perform: { [weak self] change in
-                guard let self, self.mode != nil else { return }
+                guard let self, let mode = self.mode, mode != .peeking else { return }
                 let kind: String
                 if case .moved = change { kind = "moved" } else { kind = "rebuilt" }
                 NSLog("screen layout %@, rebuild windows (%@)", kind, self.screenCoalescer.stats)
@@ -206,15 +231,40 @@ final class OverlayController {
     func enterAway() { show(.away) }
 
     // MARK: - 显示
-    /// 返回 false = 没盖（缺辅助功能权限）。已经盖着时不改模式，算盖着
+    /// 返回 false = 没盖（缺辅助功能权限）。已经盖着高优先级遮罩时不降级，算盖着
     @discardableResult
     func show(_ mode: CurtainMode) -> Bool {
-        guard windows.isEmpty else { return true }
-        if mode != .lock, !Self.canCover {
+        if !mode.canEnter(accessibilityTrusted: Self.canCover) {
             NSLog("refused to cover (%@): accessibility permission missing", "\(mode)")
             onMissingAccessibility?()
             return false
         }
+        guard mode.canSupersede(self.mode) else {
+            return true
+        }
+        // 高优先级不透明遮罩（.away / .lock / .preview）接管时，立即收起防偷窥实时模糊层
+        if mode != .peeking {
+            let wasPeeking = self.mode == .peeking || peekingPool.isVisible
+            peekingPool.hideImmediately()
+            if wasPeeking {
+                self.mode = nil
+                onPeekingCleared?()
+            }
+        }
+        if mode == .peeking {
+            let defaultPresentation = AntiPeepPresentation(
+                isActive: true,
+                isBlurred: true,
+                isTemporarilyCleared: false,
+                blurRadius: AntiPeepPolicy.default.targetBlurRadius,
+                statusText: "检测到旁人注视",
+                hintText: AntiPeepPolicy.default.defaultHintText
+            )
+            applyPeekingPresentation(defaultPresentation, policy: .default)
+            return true
+        }
+
+        guard windows.isEmpty else { return true }
         self.mode = mode
         armedAt = Date().addingTimeInterval(1)
         if mode == .away {
@@ -225,9 +275,43 @@ final class OverlayController {
         currentLevel = overlayLevel.rawValue
         buildWindows(fadeIn: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
         NSLog("overlay shown (%@)", "\(mode)")
-        installExitMonitors()
-        startWatchdog()
+        if mode.usesInputFilter {
+            installExitMonitors()
+            startWatchdog()
+        }
         return true
+    }
+
+    // MARK: - 防偷窥实时模糊（AntiPeepOverlaySink）
+
+    /// 应用防偷窥协调器下发的实时模糊状态：
+    /// 不抢焦点、不锁屏、不启动 CurtainInputFilter、不校验辅助功能权限
+    func applyPeekingPresentation(_ presentation: AntiPeepPresentation, policy: AntiPeepPolicy) {
+        if presentation.isActive {
+            // 已有不透明遮罩（.away / .lock / .preview）盖住屏幕时不降级覆盖
+            if let current = mode, current != .peeking { return }
+            let entering = mode != .peeking
+            mode = .peeking
+            peekingPool.apply(presentation: presentation, policy: policy, screens: NSScreen.screens)
+            publishPeekingWindowIDs()
+            if entering {
+                NSLog("overlay shown (peeking, engine=%@, windows=%d, space=%d)",
+                      peekingPool.engineName, peekingPool.windowCount, peekingPool.isHeldInSpace ? 1 : 0)
+            }
+        } else {
+            guard mode == .peeking || peekingPool.isVisible else { return }
+            if mode == .peeking { mode = nil }
+            peekingPool.apply(presentation: presentation, policy: policy, screens: NSScreen.screens) { [weak self] in
+                guard let self, self.mode == nil else { return }
+                CurtainInfoFile.clear()
+                NSLog("overlay hide (peeking completed)")
+            }
+        }
+    }
+
+    private func publishPeekingWindowIDs() {
+        let ids = peekingPool.activeWindowIDs
+        CurtainInfoFile.write(pid: getpid(), windowIDs: ids)
     }
 
     /// 给当前每块屏建窗、上屏，背景缓存里有就第 0 帧贴上，没有的异步补上；建完把当前布局记为基线。
@@ -317,6 +401,8 @@ final class OverlayController {
     // MARK: - 隐藏
     func hide() {
         NSLog("overlay hide")
+        let wasPeeking = mode == .peeking || peekingPool.isVisible
+        peekingPool.hideImmediately()
         dismissUnlock("幕布已撤下")
         removeExitMonitors()
         watchdog?.cancel(); watchdog = nil
@@ -329,6 +415,7 @@ final class OverlayController {
         windows.removeAll()
         wallpaperLayers.removeAll()
         mode = nil
+        if wasPeeking { onPeekingCleared?() }
         screenCoalescer.reset()     // 清基线，也让排着的回调失效
         // 非原图壁纸背景时释放原始全分辨率 IOSurface，并清掉模糊缓存里的原图强引用
         if Prefs.curtainBackground != .wallpaper {
@@ -339,15 +426,15 @@ final class OverlayController {
 
     // MARK: - 退出路径
     private func handlePhysicalInput() {
-        guard let mode, Date() >= armedAt else { return }
+        guard let mode, mode.usesInputFilter, Date() >= armedAt else { return }
         if mode == .away, awayUnlock == .systemAuth { showUnlock(); return }
         NSLog("真人输入 -> 撤遮罩 (%@)", "\(mode)")
         Task { await safeHide() }
     }
 
-    /// 撤遮罩，但绝不露出已解锁的桌面：离开模式下先锁屏再撤
+    /// 撤遮罩，但绝不露出已解锁的桌面：离开模式下先锁屏再撤；防偷窥模式直接撤且绝不锁屏
     func safeHide() async {
-        if mode == .away { await lockThenHide() } else { hide() }
+        if mode?.locksScreenOnSafeHide == true { await lockThenHide() } else { hide() }
     }
 
     // MARK: - 控制接口（ControlServer 调用）
@@ -360,17 +447,24 @@ final class OverlayController {
             }
         case "hide":    await safeHide()
         case "status":  break
-        default:        return ["ok": false, "error": "未知命令 \(cmd)，可用：away / preview / hide / status"]
+        default:        return ["ok": false, "error": "未知命令 \(cmd)，可用：away / preview / guard-on / guard-off / enroll-owner / clear-owner / peek-on / peek-off / peek-pause / peek-resume / hide / status"]
         }
         var s: [String: Any] = ["ok": true, "running": true,
-                                "mode": mode.map { "\($0)" } ?? "none",
-                                "locked": sessionLocked()]
-        if mode != nil {
-            s["exitPathsHealthy"] = inputFilter.isHealthy
-            s["level"] = currentLevel
-            s["space"] = space?.holds(windows) ?? false
-            s["unlock"] = awayUnlock.rawValue
-            s["unlocking"] = unlockPanel != nil
+                                "mode": mode.map(\.rawValue) ?? "none",
+                                "locked": sessionLocked(),
+                                "peekingEngine": peekingPool.engineName,
+                                "peekingPoolWindows": peekingPool.windowCount]
+        if let mode {
+            if mode == .peeking {
+                s["inputFilter"] = false
+                s["space"] = peekingPool.isHeldInSpace
+            } else {
+                s["exitPathsHealthy"] = inputFilter.isHealthy
+                s["level"] = currentLevel
+                s["space"] = space?.holds(windows) ?? false
+                s["unlock"] = awayUnlock.rawValue
+                s["unlocking"] = unlockPanel != nil
+            }
         }
         return s
     }

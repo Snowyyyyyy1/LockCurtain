@@ -1,0 +1,997 @@
+// VisionGuardEngine.swift —— 端侧 2D 人脸识别与视觉防偷窥核心引擎
+//
+// 整合摄像头低功耗采样、IoU 多目标追踪、防误报过滤、快遮慢放滞回状态机，
+// 向上层动态毛玻璃遮罩输出统一的 VisionGuardState（定义于 AntiPeepTypes.swift）。
+
+import AVFoundation
+import CoreGraphics
+import CoreVideo
+import Foundation
+
+// ==============================================================================
+// MARK: - 引擎配置（对外状态 VisionGuardState 统一定义于 Sources/AntiPeepTypes.swift）
+// ==============================================================================
+
+/// 引擎可调参数（默认值经桌面常见视距 50–120 cm 标定）
+public struct VisionGuardConfig: Sendable, Equatable {
+    /// 主人余弦相似度判定阈值（InsightFace w600k_mbf 推荐 0.40–0.45）
+    public var ownerMatchThreshold: Float = 0.42
+    /// 最小有效人脸宽度占比（过滤远处路人，默认 6%）
+    public var minFaceWidthRatio: Double = 0.06
+    /// 陌生人最大看屏偏航角绝对值（弧度，约 40°；超过视为侧头路过）
+    public var maxPeepingYawRadians: Double = 0.70
+    /// 陌生人最大看屏俯仰角绝对值（弧度，约 31.5°；超过视为低头看手机/抬头）
+    public var maxPeepingPitchRadians: Double = 0.55
+    /// 静态背景脸判定帧数阈值（海报/照片连续不动 N 帧后标为静态背景）
+    public var staticBackgroundFrameThreshold: Int = 8
+    /// 静态背景脸中心点归一化位移容差
+    public var staticCenterTolerance: Double = 0.008
+    /// 静态背景脸宽高归一化变化容差
+    public var staticSizeTolerance: Double = 0.008
+    /// 静态背景脸特征相似度下限（若有历史特征）
+    public var staticEmbeddingSimilarityThreshold: Float = 0.96
+    /// 平稳态帧间隔（0.40s = 2.5 FPS，落在 2–3 FPS 节能区间）
+    public var idleFrameInterval: TimeInterval = 0.40
+    /// 活跃态帧间隔（0.11s ≈ 9.1 FPS，落在 8–10 FPS 快速响应区间）
+    public var activeFrameInterval: TimeInterval = 0.11
+    /// 连续追踪同一主人框时的特征复验间隔（默认 4.0s，落在 3–5s 省电区间）
+    public var ownerReverifyInterval: TimeInterval = 4.0
+    /// IoU 追踪器关联阈值
+    public var trackerIoUThreshold: Double = 0.35
+    /// IoU 追踪器允许短暂漏检帧数
+    public var trackerMaxMissedFrames: Int = 2
+    /// 快遮确认：最少连续威胁帧数（>= 2 帧）
+    public var peepingConfirmFrames: Int = 2
+    /// 快遮确认：最短连续威胁时长（默认 0.45s，落在 0.4–0.6s 区间）
+    public var peepingConfirmDuration: TimeInterval = 0.45
+    /// 慢放恢复：威胁完全消失后保持遮罩时长（默认 1.8s，落在 1.5–2.0s 区间）
+    public var clearHoldDuration: TimeInterval = 1.8
+    /// 主人离开超时时长（默认 5.0s）
+    public var ownerAbsentTimeout: TimeInterval = 5.0
+    /// 主人档案模型标识（为空表示接受全部已录入模板）
+    public var modelIdentifier: String? = "w600k_mbf_v1"
+
+    public init() {}
+}
+
+// ==============================================================================
+// MARK: - 诊断报告模型
+// ==============================================================================
+
+/// 单张被追踪人脸的处置结论
+public enum FaceDisposition: String, Sendable, Equatable {
+    case owner
+    case peepingThreat
+    case ignoredTooSmall
+    case ignoredHeadPose
+    case ignoredStaticBackground
+    case unalignedSkipped
+}
+
+/// 单张人脸的帧级追踪与识别诊断
+public struct TrackedFaceReport: Sendable, Equatable {
+    public let trackID: Int
+    public let boundingBox: CGRect
+    public let widthRatio: Double
+    public let captureQuality: Float
+    public let yaw: Double?
+    public let pitch: Double?
+    public let roll: Double?
+    public let ownerScore: Float?
+    public let usedCachedIdentity: Bool
+    public let staticFrameStreak: Int
+    public let disposition: FaceDisposition
+
+    public init(
+        trackID: Int,
+        boundingBox: CGRect,
+        widthRatio: Double,
+        captureQuality: Float,
+        yaw: Double?,
+        pitch: Double?,
+        roll: Double?,
+        ownerScore: Float?,
+        usedCachedIdentity: Bool,
+        staticFrameStreak: Int,
+        disposition: FaceDisposition
+    ) {
+        self.trackID = trackID
+        self.boundingBox = boundingBox
+        self.widthRatio = widthRatio
+        self.captureQuality = captureQuality
+        self.yaw = yaw
+        self.pitch = pitch
+        self.roll = roll
+        self.ownerScore = ownerScore
+        self.usedCachedIdentity = usedCachedIdentity
+        self.staticFrameStreak = staticFrameStreak
+        self.disposition = disposition
+    }
+}
+
+/// 单帧完整视觉诊断（供 CLI `--watch`、单测和主程序状态栏调试面板消费）
+public struct VisionFrameDiagnostics: Sendable, Equatable {
+    public let timestamp: TimeInterval
+    public let state: VisionGuardState
+    public let faces: [TrackedFaceReport]
+    public let ownerPresent: Bool
+    public let bestOwnerScore: Float?
+    public let activeThreatCount: Int
+    public let inferenceCount: Int
+    public let processingMilliseconds: Double
+    public let targetFPS: Double
+
+    public init(
+        timestamp: TimeInterval,
+        state: VisionGuardState,
+        faces: [TrackedFaceReport],
+        ownerPresent: Bool,
+        bestOwnerScore: Float?,
+        activeThreatCount: Int,
+        inferenceCount: Int,
+        processingMilliseconds: Double,
+        targetFPS: Double
+    ) {
+        self.timestamp = timestamp
+        self.state = state
+        self.faces = faces
+        self.ownerPresent = ownerPresent
+        self.bestOwnerScore = bestOwnerScore
+        self.activeThreatCount = activeThreatCount
+        self.inferenceCount = inferenceCount
+        self.processingMilliseconds = processingMilliseconds
+        self.targetFPS = targetFPS
+    }
+}
+
+// ==============================================================================
+// MARK: - 轻量多目标 IoU 追踪器（带主人身份缓存与静态背景连续计数）
+// ==============================================================================
+
+/// 单个被追踪人脸的内部状态
+public struct FaceTrack: Sendable, Equatable {
+    public let id: Int
+    public var boundingBox: CGRect
+    public var lastSeenAt: TimeInterval
+    public var missedFrames: Int
+    /// 缓存的身份判定（nil 表示尚未完成首次 Embedding 校验）
+    public var isOwner: Bool?
+    public var lastOwnerScore: Float?
+    public var lastVerifiedAt: TimeInterval?
+    public var lastEmbedding: [Float]?
+    /// 位置与尺寸几乎不变的连续帧计数（用于过滤海报/背景静态人脸）
+    public var staticFrameStreak: Int
+
+    public init(id: Int, boundingBox: CGRect, timestamp: TimeInterval) {
+        self.id = id
+        self.boundingBox = boundingBox
+        self.lastSeenAt = timestamp
+        self.missedFrames = 0
+        self.isOwner = nil
+        self.lastOwnerScore = nil
+        self.lastVerifiedAt = nil
+        self.lastEmbedding = nil
+        self.staticFrameStreak = 0
+    }
+
+    /// 判断本帧是否必须调用 CoreML 提取 Embedding
+    public func needsEmbedding(at now: TimeInterval, ownerReverifyInterval: TimeInterval) -> Bool {
+        guard let isOwner, let lastVerifiedAt else {
+            return true
+        }
+        if isOwner {
+            // 连续跟踪同一主人框时缓存身份，每 3–5 秒复验一次以大幅降低 ANE 负载
+            return (now - lastVerifiedAt) >= ownerReverifyInterval
+        }
+        // 非主人（陌生人）在尚未判定为静态背景前按较高频率复验，防止主人转头误判成陌生人后无法快速纠正
+        return (now - lastVerifiedAt) >= min(1.0, ownerReverifyInterval * 0.25)
+    }
+}
+
+/// 轻量贪心 IoU 多目标追踪器
+public final class FaceIoUTracker {
+    public let iouThreshold: Double
+    public let maxMissedFrames: Int
+    public let staticCenterTolerance: Double
+    public let staticSizeTolerance: Double
+
+    private var nextID = 1
+    public private(set) var tracks: [FaceTrack] = []
+
+    public init(
+        iouThreshold: Double = 0.35,
+        maxMissedFrames: Int = 2,
+        staticCenterTolerance: Double = 0.008,
+        staticSizeTolerance: Double = 0.008
+    ) {
+        self.iouThreshold = iouThreshold
+        self.maxMissedFrames = maxMissedFrames
+        self.staticCenterTolerance = staticCenterTolerance
+        self.staticSizeTolerance = staticSizeTolerance
+    }
+
+    /// 将本帧检测框与现有轨迹按最大 IoU 贪心匹配，返回每个检测框对应的 (trackIndex, isNewTrack)
+    public func update(
+        boxes: [CGRect],
+        at timestamp: TimeInterval
+    ) -> [(trackID: Int, isNew: Bool)] {
+        var matchedTrackIndices = Set<Int>()
+        var assignments = [(trackID: Int, isNew: Bool)](repeating: (0, true), count: boxes.count)
+
+        // 构建所有超过阈值的候选对并按 IoU 降序贪心匹配
+        var candidates: [(boxIndex: Int, trackIndex: Int, iou: Double)] = []
+        for (bi, box) in boxes.enumerated() {
+            for (ti, track) in tracks.enumerated() {
+                let iou = FaceAligner.rectIoU(box, track.boundingBox)
+                if iou >= iouThreshold {
+                    candidates.append((bi, ti, iou))
+                }
+            }
+        }
+        candidates.sort { $0.iou > $1.iou }
+
+        var matchedBoxes = Set<Int>()
+        for candidate in candidates {
+            if matchedBoxes.contains(candidate.boxIndex) || matchedTrackIndices.contains(candidate.trackIndex) {
+                continue
+            }
+            matchedBoxes.insert(candidate.boxIndex)
+            matchedTrackIndices.insert(candidate.trackIndex)
+
+            let prevBox = tracks[candidate.trackIndex].boundingBox
+            let newBox = boxes[candidate.boxIndex]
+            let nearlyStill = Self.isBoxNearlyStill(
+                prevBox,
+                newBox,
+                centerTolerance: staticCenterTolerance,
+                sizeTolerance: staticSizeTolerance
+            )
+
+            tracks[candidate.trackIndex].boundingBox = newBox
+            tracks[candidate.trackIndex].lastSeenAt = timestamp
+            tracks[candidate.trackIndex].missedFrames = 0
+            tracks[candidate.trackIndex].staticFrameStreak = nearlyStill
+                ? tracks[candidate.trackIndex].staticFrameStreak + 1
+                : 0
+
+            assignments[candidate.boxIndex] = (tracks[candidate.trackIndex].id, false)
+        }
+
+        // 未匹配的旧轨迹累加 missedFrames，超限清理
+        for ti in tracks.indices where !matchedTrackIndices.contains(ti) {
+            tracks[ti].missedFrames += 1
+        }
+        tracks.removeAll { $0.missedFrames > maxMissedFrames }
+
+        // 为未匹配的新检测框创建新轨迹
+        for (bi, box) in boxes.enumerated() where !matchedBoxes.contains(bi) {
+            let newTrack = FaceTrack(id: nextID, boundingBox: box, timestamp: timestamp)
+            nextID += 1
+            tracks.append(newTrack)
+            assignments[bi] = (newTrack.id, true)
+        }
+
+        return assignments
+    }
+
+    public func track(id: Int) -> FaceTrack? {
+        tracks.first { $0.id == id }
+    }
+
+    /// 写回某条轨迹的最新特征验证结果
+    public func recordVerification(
+        trackID: Int,
+        isOwner: Bool,
+        score: Float,
+        embedding: [Float],
+        staticEmbeddingSimilarityThreshold: Float,
+        at timestamp: TimeInterval
+    ) {
+        guard let idx = tracks.firstIndex(where: { $0.id == trackID }) else { return }
+        if let prevEmbedding = tracks[idx].lastEmbedding {
+            let selfSim = FaceEmbedder.cosineSimilarity(prevEmbedding, embedding)
+            if selfSim < staticEmbeddingSimilarityThreshold {
+                // 画面纹理显著变化（表情/转头），清零静态背景计数
+                tracks[idx].staticFrameStreak = 0
+            }
+        }
+        tracks[idx].isOwner = isOwner
+        tracks[idx].lastOwnerScore = score
+        tracks[idx].lastEmbedding = embedding
+        tracks[idx].lastVerifiedAt = timestamp
+    }
+
+    public func reset() {
+        tracks.removeAll()
+        nextID = 1
+    }
+
+    public static func isBoxNearlyStill(
+        _ a: CGRect,
+        _ b: CGRect,
+        centerTolerance: Double,
+        sizeTolerance: Double
+    ) -> Bool {
+        let dx = abs(Double(a.midX - b.midX))
+        let dy = abs(Double(a.midY - b.midY))
+        let dw = abs(Double(a.width - b.width))
+        let dh = abs(Double(a.height - b.height))
+        return dx <= centerTolerance && dy <= centerTolerance && dw <= sizeTolerance && dh <= sizeTolerance
+    }
+}
+
+// ==============================================================================
+// MARK: - 防误报过滤器（最小尺寸 / 头姿粗筛 / 静态背景脸）
+// ==============================================================================
+
+public enum PeepingFilter {
+    /// 判断人脸是否通过最小宽度占比门槛（过滤远处路人）
+    public static func passesMinimumSize(
+        widthRatio: Double,
+        config: VisionGuardConfig
+    ) -> Bool {
+        widthRatio >= config.minFaceWidthRatio
+    }
+
+    /// 判断非主人人脸的头姿是否像是在看屏幕（过滤明显侧头/低头看手机的旁人）
+    public static func isLookingTowardScreen(
+        yaw: Double?,
+        pitch: Double?,
+        config: VisionGuardConfig
+    ) -> Bool {
+        if let yaw, abs(yaw) > config.maxPeepingYawRadians {
+            return false
+        }
+        if let pitch, abs(pitch) > config.maxPeepingPitchRadians {
+            return false
+        }
+        return true
+    }
+
+    /// 判断非主人轨迹是否属于静态背景脸（海报、照片、摆件）
+    public static func isStaticBackgroundFace(
+        staticFrameStreak: Int,
+        config: VisionGuardConfig
+    ) -> Bool {
+        staticFrameStreak >= config.staticBackgroundFrameThreshold
+    }
+
+    /// 综合判定单张非主人人脸的处置结果
+    public static func classifyNonOwner(
+        widthRatio: Double,
+        yaw: Double?,
+        pitch: Double?,
+        staticFrameStreak: Int,
+        config: VisionGuardConfig
+    ) -> FaceDisposition {
+        if !passesMinimumSize(widthRatio: widthRatio, config: config) {
+            return .ignoredTooSmall
+        }
+        if isStaticBackgroundFace(staticFrameStreak: staticFrameStreak, config: config) {
+            return .ignoredStaticBackground
+        }
+        if !isLookingTowardScreen(yaw: yaw, pitch: pitch, config: config) {
+            return .ignoredHeadPose
+        }
+        return .peepingThreat
+    }
+}
+
+// ==============================================================================
+// MARK: - 快遮慢放滞回状态机
+// ==============================================================================
+
+/// 单帧摘要观测（输入给状态机的纯数据契约）
+public struct GuardFrameObservation: Sendable, Equatable {
+    public let ownerPresent: Bool
+    public let activeThreatCount: Int
+    public let threatDirection: PeepDirection?
+
+    public init(
+        ownerPresent: Bool,
+        activeThreatCount: Int,
+        threatDirection: PeepDirection? = nil
+    ) {
+        self.ownerPresent = ownerPresent
+        self.activeThreatCount = activeThreatCount
+        self.threatDirection = threatDirection
+    }
+}
+
+/// 纯确定性快遮慢放状态机（可在单元测试中用虚拟时间戳做全路径验证）
+public final class VisionGuardStateMachine {
+    public var config: VisionGuardConfig
+    public private(set) var state: VisionGuardState = .idle
+
+    private var consecutiveThreatFrames = 0
+    private var threatStartedAt: TimeInterval?
+    private var threatClearedAt: TimeInterval?
+    private var lastOwnerSeenAt: TimeInterval?
+    private var lastConfirmedCount = 1
+    private var lastConfirmedDirection: PeepDirection?
+
+    public init(config: VisionGuardConfig = VisionGuardConfig()) {
+        self.config = config
+    }
+
+    /// 启动状态机（进入初始监控态）
+    public func activate(at now: TimeInterval) {
+        state = .ownerClear
+        consecutiveThreatFrames = 0
+        threatStartedAt = nil
+        threatClearedAt = nil
+        lastOwnerSeenAt = now
+        lastConfirmedCount = 1
+        lastConfirmedDirection = nil
+    }
+
+    /// 停止状态机并回到 idle
+    public func deactivate() {
+        state = .idle
+        consecutiveThreatFrames = 0
+        threatStartedAt = nil
+        threatClearedAt = nil
+        lastOwnerSeenAt = nil
+        lastConfirmedCount = 1
+        lastConfirmedDirection = nil
+    }
+
+    /// 推进一步状态转移
+    @discardableResult
+    public func step(observation: GuardFrameObservation, at now: TimeInterval) -> VisionGuardState {
+        if state == .idle {
+            activate(at: now)
+        }
+
+        if observation.ownerPresent {
+            lastOwnerSeenAt = now
+        }
+
+        if observation.activeThreatCount > 0 {
+            // 检测到有效陌生人看屏：重置恢复计时并累加连续威胁计数
+            threatClearedAt = nil
+            if threatStartedAt == nil {
+                threatStartedAt = now
+                consecutiveThreatFrames = 1
+            } else {
+                consecutiveThreatFrames += 1
+            }
+
+            let elapsed = now - (threatStartedAt ?? now)
+            if state.isPeepingConfirmed {
+                lastConfirmedCount = observation.activeThreatCount
+                lastConfirmedDirection = observation.threatDirection
+                state = .peepingConfirmed(
+                    strangerCount: lastConfirmedCount,
+                    direction: lastConfirmedDirection
+                )
+                return state
+            }
+
+            let enoughFrames = consecutiveThreatFrames >= max(1, config.peepingConfirmFrames)
+            let enoughDuration = elapsed >= config.peepingConfirmDuration
+            if enoughFrames && enoughDuration {
+                lastConfirmedCount = observation.activeThreatCount
+                lastConfirmedDirection = observation.threatDirection
+                state = .peepingConfirmed(
+                    strangerCount: lastConfirmedCount,
+                    direction: lastConfirmedDirection
+                )
+            } else {
+                state = .peepingSuspected(strangerCount: observation.activeThreatCount)
+            }
+            return state
+        }
+
+        // 本帧无有效威胁：清零连续威胁累积
+        consecutiveThreatFrames = 0
+        threatStartedAt = nil
+
+        // 若正处于已确认偷窥态，必须等待威胁持续消失满 clearHoldDuration（慢放防抖）
+        if state.isPeepingConfirmed {
+            if threatClearedAt == nil {
+                threatClearedAt = now
+            }
+            if (now - (threatClearedAt ?? now)) < config.clearHoldDuration {
+                state = .peepingConfirmed(
+                    strangerCount: lastConfirmedCount,
+                    direction: lastConfirmedDirection
+                )
+                return state
+            }
+            threatClearedAt = nil
+        }
+
+        // 威胁已解除：根据主人是否在场与离开时长决定 ownerClear / ownerAbsent
+        if observation.ownerPresent {
+            state = .ownerClear
+            return state
+        }
+
+        let absentSince = lastOwnerSeenAt ?? now
+        let absentDuration = max(0, now - absentSince)
+        if absentDuration >= config.ownerAbsentTimeout {
+            state = .ownerAbsent(duration: absentDuration)
+        } else {
+            state = .ownerClear
+        }
+        return state
+    }
+}
+
+// ==============================================================================
+// MARK: - 动态帧率节流器（平稳态 2–3 FPS / 活跃态 8–10 FPS）
+// ==============================================================================
+
+public final class AdaptiveFrameThrottler {
+    public var config: VisionGuardConfig
+    private var lastProcessedAt: TimeInterval?
+
+    public init(config: VisionGuardConfig = VisionGuardConfig()) {
+        self.config = config
+    }
+
+    /// 根据当前状态与是否存在未验证新脸计算目标采样间隔
+    public func currentInterval(state: VisionGuardState, hasPendingVerification: Bool) -> TimeInterval {
+        if hasPendingVerification || state.isPeepingSuspected || state.isPeepingConfirmed {
+            return config.activeFrameInterval
+        }
+        return config.idleFrameInterval
+    }
+
+    public func targetFPS(state: VisionGuardState, hasPendingVerification: Bool) -> Double {
+        let interval = max(0.01, currentInterval(state: state, hasPendingVerification: hasPendingVerification))
+        return 1.0 / interval
+    }
+
+    /// 判断当前时间戳的帧是否应放行处理
+    public func shouldProcess(
+        at timestamp: TimeInterval,
+        state: VisionGuardState,
+        hasPendingVerification: Bool
+    ) -> Bool {
+        let interval = currentInterval(state: state, hasPendingVerification: hasPendingVerification)
+        if let last = lastProcessedAt, (timestamp - last) < interval {
+            return false
+        }
+        lastProcessedAt = timestamp
+        return true
+    }
+
+    public func reset() {
+        lastProcessedAt = nil
+    }
+}
+
+// ==============================================================================
+// MARK: - VisionGuardEngine（端侧完整视觉防偷窥引擎）
+// ==============================================================================
+
+public enum VisionGuardEngineError: Error, LocalizedError {
+    case cameraPermissionDenied(AVAuthorizationStatus)
+    case noCameraAvailable
+    case failedToConfigureSession
+
+    public var errorDescription: String? {
+        switch self {
+        case .cameraPermissionDenied(let status):
+            return "未获得摄像头权限 (AVAuthorizationStatus=\(status.rawValue))"
+        case .noCameraAvailable:
+            return "未检测到可用的前置/内置摄像头"
+        case .failedToConfigureSession:
+            return "无法配置 AVCaptureSession 视频采集管线"
+        }
+    }
+}
+
+/// 端侧 2D 人脸识别与防偷窥视觉引擎
+///
+/// 重要安全约束：
+/// - `init` 阶段绝不访问 `AVCaptureDevice` / `AVCaptureSession`，不会触发系统摄像头授权弹窗；
+/// - 仅在调用 `start()` 启动实时采集时检查并打开摄像头；
+/// - 离线基准测试与单元测试可直接调用 `processFrame(_:timestamp:)` / `processImage(_:timestamp:)` 走完完整视觉管线。
+public final class VisionGuardEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
+    public let aligner: FaceAligner
+    public let embedder: FaceEmbedder
+    public let profileStore: OwnerProfileStore
+    public var config: VisionGuardConfig {
+        didSet {
+            processingQueue.async { [weak self] in
+                guard let self else { return }
+                self.stateMachine.config = self.config
+                self.throttler.config = self.config
+            }
+        }
+    }
+
+    /// 状态切换回调（在后台串行队列触发；UI 层可自行切回 MainActor）
+    public var onStateChange: ((VisionGuardState, VisionFrameDiagnostics) -> Void)?
+    /// 每帧诊断回调（适用于 `--watch` 终端监控与调试面板）
+    public var onDiagnostics: ((VisionFrameDiagnostics) -> Void)?
+
+    private let tracker: FaceIoUTracker
+    private let stateMachine: VisionGuardStateMachine
+    private let throttler: AdaptiveFrameThrottler
+    private let processingQueue = DispatchQueue(
+        label: "dev.local.lockcurtain.vision-guard.processing",
+        qos: .userInitiated
+    )
+
+    private let stateLock = NSLock()
+    private var _currentState: VisionGuardState = .idle
+    private var _isRunning = false
+    private var hasPendingVerification = false
+
+    private var captureSession: AVCaptureSession?
+
+    public var currentState: VisionGuardState {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _currentState
+    }
+
+    public var isRunning: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _isRunning
+    }
+
+    public init(
+        aligner: FaceAligner = FaceAligner(),
+        embedder: FaceEmbedder,
+        profileStore: OwnerProfileStore,
+        config: VisionGuardConfig = VisionGuardConfig()
+    ) {
+        self.aligner = aligner
+        self.embedder = embedder
+        self.profileStore = profileStore
+        self.config = config
+        self.tracker = FaceIoUTracker(
+            iouThreshold: config.trackerIoUThreshold,
+            maxMissedFrames: config.trackerMaxMissedFrames,
+            staticCenterTolerance: config.staticCenterTolerance,
+            staticSizeTolerance: config.staticSizeTolerance
+        )
+        self.stateMachine = VisionGuardStateMachine(config: config)
+        self.throttler = AdaptiveFrameThrottler(config: config)
+        super.init()
+    }
+
+    // --------------------------------------------------------------------------
+    // MARK: - 摄像头授权查询（零弹窗）与实时会话生命周期
+    // --------------------------------------------------------------------------
+
+    /// 查询当前摄像头授权状态（只读，不触发系统弹窗）
+    public static func cameraAuthorizationStatus() -> AVAuthorizationStatus {
+        AVCaptureDevice.authorizationStatus(for: .video)
+    }
+
+    /// 启动实时摄像头采集与防偷窥监测（vga640x480 + alwaysDiscardsLateVideoFrames）
+    public func start(requestPermissionIfNotDetermined: Bool = false) throws {
+        let status = Self.cameraAuthorizationStatus()
+        if status == .notDetermined && requestPermissionIfNotDetermined {
+            let semaphore = DispatchSemaphore(value: 0)
+            var granted = false
+            AVCaptureDevice.requestAccess(for: .video) { ok in
+                granted = ok
+                semaphore.signal()
+            }
+            semaphore.wait()
+            if !granted {
+                throw VisionGuardEngineError.cameraPermissionDenied(.denied)
+            }
+        } else if status != .authorized {
+            throw VisionGuardEngineError.cameraPermissionDenied(status)
+        }
+
+        let session = AVCaptureSession()
+        session.beginConfiguration()
+        if session.canSetSessionPreset(.vga640x480) {
+            session.sessionPreset = .vga640x480
+        }
+
+        guard let device = AVCaptureDevice.default(for: .video) else {
+            session.commitConfiguration()
+            throw VisionGuardEngineError.noCameraAvailable
+        }
+        let input = try AVCaptureDeviceInput(device: device)
+        guard session.canAddInput(input) else {
+            session.commitConfiguration()
+            throw VisionGuardEngineError.failedToConfigureSession
+        }
+        session.addInput(input)
+
+        let output = AVCaptureVideoDataOutput()
+        output.videoSettings = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+        ]
+        output.alwaysDiscardsLateVideoFrames = true
+        output.setSampleBufferDelegate(self, queue: processingQueue)
+
+        guard session.canAddOutput(output) else {
+            session.commitConfiguration()
+            throw VisionGuardEngineError.failedToConfigureSession
+        }
+        session.addOutput(output)
+        session.commitConfiguration()
+
+        let now = ProcessInfo.processInfo.systemUptime
+        processingQueue.sync {
+            self.tracker.reset()
+            self.throttler.reset()
+            self.stateMachine.activate(at: now)
+            self.hasPendingVerification = false
+        }
+
+        stateLock.lock()
+        self.captureSession = session
+        self._isRunning = true
+        self._currentState = .ownerClear
+        stateLock.unlock()
+
+        session.startRunning()
+    }
+
+    /// 停止实时摄像头采集并回到 idle 状态
+    public func stop() {
+        stateLock.lock()
+        let session = self.captureSession
+        self.captureSession = nil
+        self._isRunning = false
+        self._currentState = .idle
+        stateLock.unlock()
+
+        session?.stopRunning()
+        processingQueue.sync {
+            self.tracker.reset()
+            self.throttler.reset()
+            self.stateMachine.deactivate()
+            self.hasPendingVerification = false
+        }
+    }
+
+    /// 复位内部追踪与状态机（离线多场景测试前可调用）
+    public func resetState(at timestamp: TimeInterval? = nil) {
+        tracker.reset()
+        throttler.reset()
+        hasPendingVerification = false
+        if let timestamp {
+            stateMachine.activate(at: timestamp)
+            setCurrentState(.ownerClear)
+        } else {
+            stateMachine.deactivate()
+            setCurrentState(.idle)
+        }
+    }
+
+    // --------------------------------------------------------------------------
+    // MARK: - AVCaptureVideoDataOutputSampleBufferDelegate
+    // --------------------------------------------------------------------------
+
+    public func captureOutput(
+        _ output: AVCaptureOutput,
+        didOutput sampleBuffer: CMSampleBuffer,
+        from connection: AVCaptureConnection
+    ) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard throttler.shouldProcess(
+            at: now,
+            state: stateMachine.state,
+            hasPendingVerification: hasPendingVerification
+        ) else {
+            return
+        }
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        _ = processFrameInternal(pixelBuffer: pixelBuffer, cgImage: nil, timestamp: now)
+    }
+
+    // --------------------------------------------------------------------------
+    // MARK: - 离线 / 同步帧处理入口（完整管线：检测 -> 追踪 -> 对齐 -> ANE 推理 -> 过滤 -> 状态机）
+    // --------------------------------------------------------------------------
+
+    /// 处理一帧 CVPixelBuffer（直接走完整视觉管线）
+    public func processFrame(
+        _ pixelBuffer: CVPixelBuffer,
+        timestamp: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> VisionFrameDiagnostics {
+        processFrameInternal(pixelBuffer: pixelBuffer, cgImage: nil, timestamp: timestamp)
+    }
+
+    /// 处理一张 CGImage（用于离线图片流与端到端单元测试）
+    public func processImage(
+        _ cgImage: CGImage,
+        timestamp: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> VisionFrameDiagnostics {
+        processFrameInternal(pixelBuffer: nil, cgImage: cgImage, timestamp: timestamp)
+    }
+
+    private func processFrameInternal(
+        pixelBuffer: CVPixelBuffer?,
+        cgImage: CGImage?,
+        timestamp: TimeInterval
+    ) -> VisionFrameDiagnostics {
+        let startTime = CFAbsoluteTimeGetCurrent()
+
+        let detectedFaces: [DetectedFace]
+        do {
+            if let pixelBuffer {
+                detectedFaces = try aligner.detectFaces(in: pixelBuffer)
+            } else if let cgImage {
+                detectedFaces = try aligner.detectFaces(in: cgImage)
+            } else {
+                detectedFaces = []
+            }
+        } catch {
+            detectedFaces = []
+        }
+
+        let boxes = detectedFaces.map(\.topLeftBoundingBox)
+        let assignments = tracker.update(boxes: boxes, at: timestamp)
+        let ownerTemplates = profileStore.referenceEmbeddings(matchingModel: config.modelIdentifier)
+
+        var reports: [TrackedFaceReport] = []
+        var ownerPresent = false
+        var bestOwnerScore: Float?
+        var activeThreatCount = 0
+        var inferenceCount = 0
+        var sawNewFace = false
+
+        for (index, face) in detectedFaces.enumerated() {
+            let assignment = assignments[index]
+            if assignment.isNew {
+                sawNewFace = true
+            }
+
+            // 过小人脸（远处路人）直接短路跳过对齐与 ANE 推理，省电且杜绝远景误报
+            if !PeepingFilter.passesMinimumSize(widthRatio: face.widthRatio, config: config) {
+                let streak = tracker.track(id: assignment.trackID)?.staticFrameStreak ?? 0
+                reports.append(TrackedFaceReport(
+                    trackID: assignment.trackID,
+                    boundingBox: face.topLeftBoundingBox,
+                    widthRatio: face.widthRatio,
+                    captureQuality: face.captureQuality,
+                    yaw: face.yaw,
+                    pitch: face.pitch,
+                    roll: face.roll,
+                    ownerScore: nil,
+                    usedCachedIdentity: false,
+                    staticFrameStreak: streak,
+                    disposition: .ignoredTooSmall
+                ))
+                continue
+            }
+
+            let trackSnapshot = tracker.track(id: assignment.trackID)
+            let needInference = trackSnapshot?.needsEmbedding(
+                at: timestamp,
+                ownerReverifyInterval: config.ownerReverifyInterval
+            ) ?? true
+
+            var isOwner = trackSnapshot?.isOwner ?? false
+            var ownerScore = trackSnapshot?.lastOwnerScore
+            var usedCache = !needInference
+            var alignedOK = true
+
+            if needInference {
+                let alignedBuffer: CVPixelBuffer?
+                if let pixelBuffer {
+                    alignedBuffer = aligner.alignFace(in: pixelBuffer, face: face)
+                } else if let cgImage {
+                    alignedBuffer = aligner.alignFace(in: cgImage, face: face)
+                } else {
+                    alignedBuffer = nil
+                }
+
+                if let alignedBuffer, let embedding = try? embedder.extractEmbedding(from: alignedBuffer) {
+                    inferenceCount += 1
+                    let match = FaceEmbedder.matchOwner(
+                        embedding: embedding,
+                        against: ownerTemplates,
+                        threshold: config.ownerMatchThreshold
+                    )
+                    isOwner = match.isOwner
+                    ownerScore = match.bestScore
+                    usedCache = false
+                    tracker.recordVerification(
+                        trackID: assignment.trackID,
+                        isOwner: match.isOwner,
+                        score: match.bestScore,
+                        embedding: embedding,
+                        staticEmbeddingSimilarityThreshold: config.staticEmbeddingSimilarityThreshold,
+                        at: timestamp
+                    )
+                } else {
+                    alignedOK = false
+                }
+            }
+
+            let updatedStreak = tracker.track(id: assignment.trackID)?.staticFrameStreak ?? 0
+            let disposition: FaceDisposition
+            if !alignedOK && trackSnapshot?.isOwner == nil {
+                disposition = .unalignedSkipped
+            } else if isOwner {
+                disposition = .owner
+                ownerPresent = true
+                if let ownerScore {
+                    bestOwnerScore = max(bestOwnerScore ?? -1, ownerScore)
+                }
+            } else {
+                disposition = PeepingFilter.classifyNonOwner(
+                    widthRatio: face.widthRatio,
+                    yaw: face.yaw,
+                    pitch: face.pitch,
+                    staticFrameStreak: updatedStreak,
+                    config: config
+                )
+                if disposition == .peepingThreat {
+                    activeThreatCount += 1
+                }
+            }
+
+            reports.append(TrackedFaceReport(
+                trackID: assignment.trackID,
+                boundingBox: face.topLeftBoundingBox,
+                widthRatio: face.widthRatio,
+                captureQuality: face.captureQuality,
+                yaw: face.yaw,
+                pitch: face.pitch,
+                roll: face.roll,
+                ownerScore: ownerScore,
+                usedCachedIdentity: usedCache,
+                staticFrameStreak: updatedStreak,
+                disposition: disposition
+            ))
+        }
+
+        let ownerBox = reports
+            .filter { $0.disposition == .owner }
+            .max(by: { $0.boundingBox.width < $1.boundingBox.width })?
+            .boundingBox
+        let threatBoxes = reports
+            .filter { $0.disposition == .peepingThreat }
+            .map(\.boundingBox)
+        let threatDirection = PeepDirection.infer(threatBoxes: threatBoxes, ownerBox: ownerBox)
+
+        let previousState = currentState
+        let newState = stateMachine.step(
+            observation: GuardFrameObservation(
+                ownerPresent: ownerPresent,
+                activeThreatCount: activeThreatCount,
+                threatDirection: threatDirection
+            ),
+            at: timestamp
+        )
+        setCurrentState(newState)
+
+        // 若出现新脸或有尚未归类人脸，切到 8–10 FPS 活跃采样以便在 0.4–0.6s 内迅速确认
+        hasPendingVerification = sawNewFace || activeThreatCount > 0 || reports.contains(where: { $0.disposition == .unalignedSkipped })
+
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
+        let diagnostics = VisionFrameDiagnostics(
+            timestamp: timestamp,
+            state: newState,
+            faces: reports,
+            ownerPresent: ownerPresent,
+            bestOwnerScore: bestOwnerScore,
+            activeThreatCount: activeThreatCount,
+            inferenceCount: inferenceCount,
+            processingMilliseconds: elapsedMs,
+            targetFPS: throttler.targetFPS(
+                state: newState,
+                hasPendingVerification: hasPendingVerification
+            )
+        )
+
+        onDiagnostics?(diagnostics)
+        if newState != previousState {
+            onStateChange?(newState, diagnostics)
+        }
+        return diagnostics
+    }
+
+    private func setCurrentState(_ state: VisionGuardState) {
+        stateLock.lock()
+        _currentState = state
+        stateLock.unlock()
+    }
+}

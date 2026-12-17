@@ -92,6 +92,7 @@ enum Prefs {
         case .away: return unlock == .systemAuth ? "按任意键，验证后回来" : "按任意键，先锁屏"
         // COPY-TODO: 系统锁屏上那层幕布没有给定的提示（按键露出的是系统锁屏），先不显示
         case .lock: return ""
+        case .peeking: return ""
         }
     }
     static func curtainSubtitle(for mode: CurtainMode, unlock: AwayUnlock) -> String {
