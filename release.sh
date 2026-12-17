@@ -58,6 +58,8 @@ unset LOCKCURTAIN_APPCAST_URL LOCKCURTAIN_RIDS LOCKCURTAIN_VERSION
 echo "== Mac $VERSION"
 load_signing_key
 ./build.sh | grep -E "^\[|signature|requirement"
+# 人脸模型仅限非商用，发布包里不能有（build.sh 见 LOCKCURTAIN_EDDSA_PUBLIC_KEY 就不打包）
+! compgen -G "LockCurtain.app/Contents/Resources/*.mlmodelc" >/dev/null || { echo "发布包里有人脸模型，不能发"; exit 1; }
 [ "$(/usr/libexec/PlistBuddy -c "Print SUPublicEDKey" LockCurtain.app/Contents/Info.plist)" = "$LOCKCURTAIN_EDDSA_PUBLIC_KEY" ]
 
 rm -rf dist && mkdir dist

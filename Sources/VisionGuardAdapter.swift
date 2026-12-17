@@ -3,7 +3,8 @@
 // [INPUT]: 依赖 AppKit、AVFoundation、VisionGuardEngine、FaceAligner、FaceEmbedder、OwnerProfileStore、AntiPeepTypes
 // [OUTPUT]: 导出 VisionGuardAdapterError、EnrollmentFrameFeedback、EnrollmentPoseCoverage、VisionGuardAdapter
 // [POS]: 实现 VisionGuardSource，将后台相机/ANE 管线安全桥接到 MainActor；提供按需懒加载、锁屏/休眠停机、
-//        可视化交互面容录入（带预览会话与逐帧反馈及取消）、零开销可开关调试诊断回调及调试用人脸小图导出
+//        可视化交互面容录入（带预览会话与逐帧反馈及取消）、零开销可开关调试诊断回调及调试用人脸小图导出；
+//        模型不随发布包分发，按 App 包 → ~/Library/Application Support/LockCurtain/Models/ → 源码 Models/ 的顺序查找
 // [PROTOCOL]: Update this header on change, then check GEMINI.md
 
 import AppKit
@@ -30,7 +31,7 @@ public enum VisionGuardAdapterError: Error, LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .modelMissing(let path):
-            return "未找到人脸识别模型（\(path)），请先在仓库根目录运行 ./scripts/fetch-face-model.sh 并重新编译。"
+            return "未找到人脸识别模型（\(path)）。模型不随 App 分发，请在源码仓库根目录运行 ./scripts/fetch-face-model.sh，它会装到 \(VisionGuardAdapter.userModelURL.path)。"
         case .noOwnerEnrolled:
             return "尚未录入主人面容，请先点击「录入主人面容（正面）」后再开启视觉防偷窥。"
         case .alreadyEnrolling:
@@ -355,7 +356,7 @@ private final class OwnerEnrollmentCollector: NSObject, AVCaptureVideoDataOutput
 /// 管理模型懒加载、摄像头生命周期、锁屏/休眠自动停启、以及主人面容异步建档。
 @MainActor
 public final class VisionGuardAdapter: VisionGuardSource {
-    public static let defaultModelName = "FaceEmbedder_w600k_mbf"
+    nonisolated public static let defaultModelName = "FaceEmbedder_w600k_mbf"
 
     // MARK: - VisionGuardSource
 
@@ -526,12 +527,22 @@ public final class VisionGuardAdapter: VisionGuardSource {
         }
     }
 
-    /// 优先从 App Bundle Resources 查找已打包模型，其次回退到源码目录 Models/
+    /// 用户自己下载的模型放这里：发布包不带模型（权重仅限非商用，不随 App 分发），
+    /// scripts/fetch-face-model.sh 编译完会装到这个目录。正式版和调试版共用
+    nonisolated public static var userModelURL: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("LockCurtain/Models/\(defaultModelName).mlmodelc")
+    }
+
+    /// 查找顺序：App Bundle Resources（自己从源码编的包）→ 用户模型目录 → 当前目录 Models/ → 源码目录 Models/
     public static func resolveDefaultModelURL() -> URL? {
         let fm = FileManager.default
         if let bundled = Bundle.main.url(forResource: defaultModelName, withExtension: "mlmodelc"),
            fm.fileExists(atPath: bundled.path) {
             return bundled
+        }
+        if fm.fileExists(atPath: userModelURL.path) {
+            return userModelURL
         }
 
         let fileName = "\(defaultModelName).mlmodelc"
@@ -916,7 +927,7 @@ public final class VisionGuardAdapter: VisionGuardSource {
         if let existing = embedder { return existing }
         if let pending = embedderLoadTask { return try await pending.value }
         guard let url = modelURL, FileManager.default.fileExists(atPath: url.path) else {
-            let expected = modelURL?.path ?? "Models/\(Self.defaultModelName).mlmodelc"
+            let expected = modelURL?.path ?? Self.userModelURL.path
             throw VisionGuardAdapterError.modelMissing(expectedPath: expected)
         }
         // 模型编译可能要几秒，放在独立的后台任务里，不占摄像头启停队列（锁屏时停摄像头不必排队等它）

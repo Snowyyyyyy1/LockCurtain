@@ -155,6 +155,20 @@ defaults write dev.local.lockcurtain showMenuBarIcon -bool false
 
 合盖仍会让 MacBook 休眠，防休眠断言管不了这一条。
 
+## 视觉防偷窥的人脸模型
+
+视觉防偷窥用前置摄像头认出机主，认人靠 InsightFace 的 MobileFaceNet（`w600k_mbf`）。
+这份权重只许非商用研究和个人自用，所以仓库不放它，发布包也不带它。要用这个功能，先自己下载：
+
+```bash
+./scripts/fetch-face-model.sh        # 要 uv；下载、校验 SHA256、转成 CoreML、编译
+```
+
+脚本把模型编译到 `Models/`，再装到 `~/Library/Application Support/LockCurtain/Models/`。
+发布版从后者读，装好后重新开启视觉防偷窥就行，不用重启 App。
+自己用 `./build.sh` 编的包会顺带把 `Models/` 里的模型打进 App；`release.sh` 编的发布包不打，打进去了就报错停下。
+模型来源、校验值和实测数据见 `Models/MODEL_PROVENANCE.md`。
+
 ## 控制接口
 
 给 agent、脚本和远程控制用。App 内只有一套命令处理逻辑，本机走 Unix 域套接字，
@@ -475,6 +489,8 @@ Windows 版用 [WinSparkle](https://winsparkle.org)，和 Mac 共用同一把 Ed
 LockCurtain/
 ├── build.sh                      下载 Sparkle + 图标 + 编译 + 签署 + 权限检查
 ├── release.sh                    发布：打包、签更新包、生成 appcast、建 GitHub Release
+├── scripts/fetch-face-model.sh   下载人脸模型、转 CoreML，装到用户模型目录（模型不进仓库、不进发布包）
+├── Models/MODEL_PROVENANCE.md    人脸模型的来源、校验值、许可和实测数据
 ├── VERSION                       版本号，Mac 和 Windows 共用
 ├── release-notes/                每个版本的发布说明
 ├── README.md / README.zh-CN.md   简介和安装（英文 / 中文）

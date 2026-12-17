@@ -76,10 +76,15 @@ ditto "$SPARKLE/Sparkle.framework" "$APP/Contents/Frameworks/Sparkle.framework"
 rm -rf "$APP/Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices" "$APP/Contents/Frameworks/Sparkle.framework/XPCServices"
 
 # 打包端侧 2D 人脸识别 CoreML 模型（可选；缺失时打印提示但不中断纯幕布编译）
+# 官方发布包（release.sh / release-beta.sh 给了 LOCKCURTAIN_EDDSA_PUBLIC_KEY）不带模型：
+# InsightFace 权重仅限非商用，不随 App 分发。用户运行 scripts/fetch-face-model.sh，模型装到
+# ~/Library/Application Support/LockCurtain/Models/，App 从那里读。自己从源码编的包照旧打包，方便调试
 FACE_MODEL_SRC="Models/FaceEmbedder_w600k_mbf.mlmodelc"
 FACE_MODEL_DST="$APP/Contents/Resources/FaceEmbedder_w600k_mbf.mlmodelc"
 rm -rf "$FACE_MODEL_DST"
-if [ -d "$FACE_MODEL_SRC" ]; then
+if [ -n "${LOCKCURTAIN_EDDSA_PUBLIC_KEY:-}" ]; then
+  echo "  发布包：不打包人脸模型（用户自己运行 scripts/fetch-face-model.sh 下载）"
+elif [ -d "$FACE_MODEL_SRC" ]; then
   ditto "$FACE_MODEL_SRC" "$FACE_MODEL_DST"
   echo "  已打包模型: $FACE_MODEL_DST"
 else

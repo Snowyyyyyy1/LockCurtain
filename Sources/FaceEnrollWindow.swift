@@ -246,7 +246,7 @@ private final class FaceEnrollViewModel: ObservableObject {
 
         guard visionGuard.isModelAvailable else {
             let msg = VisionGuardAdapterError.modelMissing(
-                expectedPath: visionGuard.modelURL?.path ?? "Models/\(VisionGuardAdapter.defaultModelName).mlmodelc"
+                expectedPath: visionGuard.modelURL?.path ?? VisionGuardAdapter.userModelURL.path
             ).localizedDescription
             stage = .failed(message: msg, isCameraDenied: false)
             AntiPeepHUD.shared.show(.error, title: "缺少人脸识别模型", detail: "请检查模型文件是否打包完整")

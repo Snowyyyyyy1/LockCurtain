@@ -802,7 +802,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func enableVisionGuard() async -> Error? {
         if !visionGuard.isModelAvailable {
             let error = VisionGuardAdapterError.modelMissing(
-                expectedPath: visionGuard.modelURL?.path ?? "Models/\(VisionGuardAdapter.defaultModelName).mlmodelc"
+                expectedPath: visionGuard.modelURL?.path ?? VisionGuardAdapter.userModelURL.path
             )
             AntiPeepHUD.shared.show(.error, title: "缺少人脸识别模型", detail: error.localizedDescription)
             return error

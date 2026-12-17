@@ -7,6 +7,7 @@
 #     r50        : buffalo_l 的 w600k_r50，ResNet-50，约 83MB（FP16）；仅供离线对比。
 #                  2026-12-17 在主人实拍与人为降质样本上未优于 mbf，推理慢约 4 倍，app 未采用
 #   已存在对应 .mlmodelc 时跳过，--force 强制重建
+#   mbf 编译完会装到 ~/Library/Application Support/LockCurtain/Models/：发布包不带模型，App 从那里读
 #
 # 模型来源与许可:
 #   - 项目: deepinsight/insightface v0.7 release（buffalo_sc.zip / buffalo_l.zip）
@@ -55,8 +56,20 @@ ZIP_FILE="$CACHE_DIR/$PACK.zip"
 ONNX_FILE="$CACHE_DIR/$PACK/$ONNX_NAME"
 MLPACKAGE="$CACHE_DIR/$MODEL_NAME.mlpackage"
 
+# 装到用户模型目录：发布包不带模型，App 从这里读（见 VisionGuardAdapter.userModelURL）。
+# r50 只供离线对比，App 不用，不装
+INSTALL_DIR="$HOME/Library/Application Support/LockCurtain/Models"
+install_for_app() {
+  [ "$VARIANT" = mbf ] || return 0
+  mkdir -p "$INSTALL_DIR"
+  rm -rf "$INSTALL_DIR/$MODEL_NAME.mlmodelc"
+  ditto "$OUT_MLMODELC" "$INSTALL_DIR/$MODEL_NAME.mlmodelc"
+  echo "已装到: $INSTALL_DIR/$MODEL_NAME.mlmodelc（重新开启视觉防偷窥即可，不用重启 App）"
+}
+
 if [ "$FORCE" -eq 0 ] && [ -d "$OUT_MLMODELC" ]; then
   echo "[fetch-face-model] 已存在: ${OUT_MLMODELC}（使用 --force 强制重建）"
+  install_for_app
   exit 0
 fi
 
@@ -175,3 +188,4 @@ rm -rf "$OUT_MLMODELC"
 xcrun coremlc compile "$MLPACKAGE" "$OUT_DIR" >/dev/null
 du -sh "$OUT_MLMODELC"
 echo "完成: $OUT_MLMODELC"
+install_for_app

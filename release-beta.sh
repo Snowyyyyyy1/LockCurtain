@@ -97,6 +97,8 @@ W64="LockCurtain-$VERSION-win-x64.zip"; WA="LockCurtain-$VERSION-win-arm64.zip";
 if [ $DO_MAC = 1 ]; then
   echo "== Mac $VERSION"
   ./build.sh | grep -E "^\[|signature|requirement"
+  # 人脸模型仅限非商用，发布包里不能有（build.sh 见 LOCKCURTAIN_EDDSA_PUBLIC_KEY 就不打包）
+  ! compgen -G "LockCurtain.app/Contents/Resources/*.mlmodelc" >/dev/null || { echo "发布包里有人脸模型，不能发"; exit 1; }
   P=LockCurtain.app/Contents/Info.plist
   plist() { /usr/libexec/PlistBuddy -c "Print $1" "$P"; }
   [ "$(plist SUPublicEDKey)" = "$LOCKCURTAIN_EDDSA_PUBLIC_KEY" ]
