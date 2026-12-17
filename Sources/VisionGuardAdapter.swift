@@ -150,25 +150,27 @@ private final class OwnerEnrollmentCollector: NSObject, AVCaptureVideoDataOutput
         }
 
         let face = faces[0]
+        // 录入不传 detailFor，每张脸都有质量分
+        let quality = face.captureQuality ?? 0
         if face.widthRatio < 0.12 {
-            if shouldEmitUI { emit(quality: face.captureQuality, text: "距离过远，请靠近摄像头", acceptable: false) }
+            if shouldEmitUI { emit(quality: quality, text: "距离过远，请靠近摄像头", acceptable: false) }
             return
         }
         if let yaw = face.yaw, abs(yaw) > 0.50 {
-            if shouldEmitUI { emit(quality: face.captureQuality, text: "请正对镜头，不要大幅侧头", acceptable: false) }
+            if shouldEmitUI { emit(quality: quality, text: "请正对镜头，不要大幅侧头", acceptable: false) }
             return
         }
-        if face.captureQuality < 0.35 {
+        if quality < 0.35 {
             if shouldEmitUI {
-                let pct = Int((face.captureQuality * 100).rounded())
-                emit(quality: face.captureQuality, text: "画面清晰度偏低（\(pct)%），请保持稳定与光线充足", acceptable: false)
+                let pct = Int((quality * 100).rounded())
+                emit(quality: quality, text: "画面清晰度偏低（\(pct)%），请保持稳定与光线充足", acceptable: false)
             }
             return
         }
 
         if !canCaptureSample {
             if shouldEmitUI {
-                emit(quality: face.captureQuality, text: "正在采样 \(collected.count)/\(targetSamples)，请保持正对镜头…", acceptable: true)
+                emit(quality: quality, text: "正在采样 \(collected.count)/\(targetSamples)，请保持正对镜头…", acceptable: true)
             }
             return
         }
@@ -176,16 +178,16 @@ private final class OwnerEnrollmentCollector: NSObject, AVCaptureVideoDataOutput
         guard let aligned = aligner.alignFace(in: pb, face: face),
               let emb = try? embedder.extractEmbedding(from: aligned) else {
             if shouldEmitUI {
-                emit(quality: face.captureQuality, text: "请正对镜头，确保双眼与嘴部清晰可见", acceptable: false)
+                emit(quality: quality, text: "请正对镜头，确保双眼与嘴部清晰可见", acceptable: false)
             }
             return
         }
 
         lastCaptureAt = now
-        collected.append((emb, face.captureQuality))
+        collected.append((emb, quality))
         onProgress(collected.count, targetSamples)
         emit(
-            quality: face.captureQuality,
+            quality: quality,
             text: collected.count >= targetSamples
                 ? "采样完成 \(collected.count)/\(targetSamples)"
                 : "正在采样 \(collected.count)/\(targetSamples)，请保持正对镜头…",
@@ -812,7 +814,7 @@ public final class VisionGuardAdapter: VisionGuardSource {
                 if session.canSetSessionPreset(.vga640x480) {
                     session.sessionPreset = .vga640x480
                 }
-                guard let device = AVCaptureDevice.default(for: .video) else {
+                guard let device = VisionGuardEngine.preferredCamera() else {
                     session.commitConfiguration()
                     cont.resume(throwing: VisionGuardAdapterError.noCameraAvailable)
                     return
@@ -833,7 +835,7 @@ public final class VisionGuardAdapter: VisionGuardSource {
                 session.addInput(input)
 
                 let output = AVCaptureVideoDataOutput()
-                output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+                output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange]
                 output.alwaysDiscardsLateVideoFrames = true
 
                 let finishLock = NSLock()

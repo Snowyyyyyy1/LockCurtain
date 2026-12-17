@@ -120,7 +120,8 @@ public struct TrackedFaceReport: Sendable, Equatable {
     public let trackID: Int
     public let boundingBox: CGRect
     public let widthRatio: Double
-    public let captureQuality: Float
+    /// nil 表示本帧沿用缓存身份，没有做质量分析
+    public let captureQuality: Float?
     public let yaw: Double?
     public let pitch: Double?
     public let roll: Double?
@@ -137,7 +138,7 @@ public struct TrackedFaceReport: Sendable, Equatable {
         trackID: Int,
         boundingBox: CGRect,
         widthRatio: Double,
-        captureQuality: Float,
+        captureQuality: Float?,
         yaw: Double?,
         pitch: Double?,
         roll: Double?,
@@ -678,6 +679,9 @@ public final class VisionGuardEngine: NSObject, AVCaptureVideoDataOutputSampleBu
     private var _currentState: VisionGuardState = .idle
     private var _isRunning = false
     private var hasPendingVerification = false
+    /// 摄像头设备与当前出帧节奏（只在 start/stop 与 processingQueue 上访问）
+    private var captureDevice: AVCaptureDevice?
+    private var appliedFrameInterval: TimeInterval = 0
     private var lastFrameTimestamp: TimeInterval?
     private var smoothedFPS: Double = 0
 
@@ -733,6 +737,13 @@ public final class VisionGuardEngine: NSObject, AVCaptureVideoDataOutputSampleBu
     // MARK: - 摄像头授权查询（零弹窗）与实时会话生命周期
     // --------------------------------------------------------------------------
 
+    /// 防偷窥要看的是坐在 Mac 前的人：优先内置摄像头。
+    /// 系统默认设备可能是旁边的 iPhone（连续互通相机），那样拍到的不是屏幕前
+    public static func preferredCamera() -> AVCaptureDevice? {
+        AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .unspecified)
+            ?? AVCaptureDevice.default(for: .video)
+    }
+
     /// 查询当前摄像头授权状态（只读，不触发系统弹窗）
     public static func cameraAuthorizationStatus() -> AVAuthorizationStatus {
         AVCaptureDevice.authorizationStatus(for: .video)
@@ -762,7 +773,7 @@ public final class VisionGuardEngine: NSObject, AVCaptureVideoDataOutputSampleBu
             session.sessionPreset = .vga640x480
         }
 
-        guard let device = AVCaptureDevice.default(for: .video) else {
+        guard let device = Self.preferredCamera() else {
             session.commitConfiguration()
             throw VisionGuardEngineError.noCameraAvailable
         }
@@ -775,7 +786,8 @@ public final class VisionGuardEngine: NSObject, AVCaptureVideoDataOutputSampleBu
 
         let output = AVCaptureVideoDataOutput()
         output.videoSettings = [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            // 摄像头原生 YUV：Vision 与 CoreImage 直接吃，省掉每帧转 BGRA
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
         ]
         output.alwaysDiscardsLateVideoFrames = true
         output.setSampleBufferDelegate(self, queue: processingQueue)
@@ -794,6 +806,8 @@ public final class VisionGuardEngine: NSObject, AVCaptureVideoDataOutputSampleBu
 
         let now = ProcessInfo.processInfo.systemUptime
         processingQueue.sync {
+            self.captureDevice = device
+            self.appliedFrameInterval = 0
             self.tracker.reset()
             self.throttler.reset()
             self.stateMachine.activate(at: now)
@@ -823,6 +837,7 @@ public final class VisionGuardEngine: NSObject, AVCaptureVideoDataOutputSampleBu
 
         session?.stopRunning()
         processingQueue.sync {
+            self.captureDevice = nil
             self.tracker.reset()
             self.throttler.reset()
             self.stateMachine.deactivate()
@@ -852,12 +867,40 @@ public final class VisionGuardEngine: NSObject, AVCaptureVideoDataOutputSampleBu
     // MARK: - AVCaptureVideoDataOutputSampleBufferDelegate
     // --------------------------------------------------------------------------
 
+    /// 让摄像头出帧节奏跟上处理节奏：空闲 0.4s 处理一帧时，不必让传感器按 30fps 出帧再在回调里扔掉。
+    /// 出帧比处理快 1.5 倍，节流器到点时总有新帧可用
+    private func matchCameraFrameRate(toInterval interval: TimeInterval) {
+        guard let device = captureDevice, abs(interval - appliedFrameInterval) > 0.001 else { return }
+        appliedFrameInterval = interval
+        let wanted = 1.5 / interval
+        let ranges = device.activeFormat.videoSupportedFrameRateRanges
+        // 只能设在设备支持的区间内，否则 AVFoundation 直接抛异常
+        let range = ranges.first(where: { $0.minFrameRate <= wanted && wanted <= $0.maxFrameRate })
+            ?? ranges.min(by: {
+                min(abs($0.minFrameRate - wanted), abs($0.maxFrameRate - wanted))
+                    < min(abs($1.minFrameRate - wanted), abs($1.maxFrameRate - wanted))
+            })
+        guard let range else { return }
+        let fps = min(max(wanted, range.minFrameRate), range.maxFrameRate)
+        var duration = CMTime(seconds: 1.0 / fps, preferredTimescale: 600)
+        duration = CMTimeMaximum(duration, range.minFrameDuration)
+        duration = CMTimeMinimum(duration, range.maxFrameDuration)
+        guard (try? device.lockForConfiguration()) != nil else { return }
+        device.activeVideoMinFrameDuration = duration
+        device.activeVideoMaxFrameDuration = duration
+        device.unlockForConfiguration()
+    }
+
     public func captureOutput(
         _ output: AVCaptureOutput,
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
         let now = ProcessInfo.processInfo.systemUptime
+        matchCameraFrameRate(toInterval: throttler.currentInterval(
+            state: stateMachine.state,
+            hasPendingVerification: hasPendingVerification
+        ))
         guard throttler.shouldProcess(
             at: now,
             state: stateMachine.state,
@@ -896,12 +939,31 @@ public final class VisionGuardEngine: NSObject, AVCaptureVideoDataOutputSampleBu
     ) -> VisionFrameDiagnostics {
         let startTime = CFAbsoluteTimeGetCurrent()
 
+        // 拿到人脸框后先更新追踪器，再只对需要重新比对的脸做关键点与质量分析：
+        // 主人身份缓存期间大多数帧只跑最轻的人脸框检测
+        let config = self.config
+        var trackedAssignments: [(trackID: Int, isNew: Bool)]?
+        let detailFor: ([CGRect]) -> IndexSet = { [tracker] boxes in
+            let assigned = tracker.update(boxes: boxes, at: timestamp)
+            trackedAssignments = assigned
+            var picks = IndexSet()
+            for (i, box) in boxes.enumerated()
+            where PeepingFilter.passesMinimumSize(widthRatio: Double(box.width), config: config) {
+                let needs = tracker.track(id: assigned[i].trackID)?.needsEmbedding(
+                    at: timestamp,
+                    ownerReverifyInterval: config.ownerReverifyInterval
+                ) ?? true
+                if needs { picks.insert(i) }
+            }
+            return picks
+        }
+
         let detectedFaces: [DetectedFace]
         do {
             if let pixelBuffer {
-                detectedFaces = try aligner.detectFaces(in: pixelBuffer)
+                detectedFaces = try aligner.detectFaces(in: pixelBuffer, detailFor: detailFor)
             } else if let cgImage {
-                detectedFaces = try aligner.detectFaces(in: cgImage)
+                detectedFaces = try aligner.detectFaces(in: cgImage, detailFor: detailFor)
             } else {
                 detectedFaces = []
             }
@@ -909,8 +971,9 @@ public final class VisionGuardEngine: NSObject, AVCaptureVideoDataOutputSampleBu
             detectedFaces = []
         }
 
-        let boxes = detectedFaces.map(\.topLeftBoundingBox)
-        let assignments = tracker.update(boxes: boxes, at: timestamp)
+        // 没检测到人脸（或检测出错）时回调不会触发，仍要让追踪器老化旧轨迹
+        let assignments = trackedAssignments ?? tracker.update(
+            boxes: detectedFaces.map(\.topLeftBoundingBox), at: timestamp)
         let ownerTemplates = profileStore.referenceEmbeddings(matchingModel: config.modelIdentifier)
 
         var reports: [TrackedFaceReport] = []
@@ -976,7 +1039,7 @@ public final class VisionGuardEngine: NSObject, AVCaptureVideoDataOutputSampleBu
                     )
                     let trackAge = timestamp - (trackSnapshot?.firstSeenAt ?? timestamp)
                     if !match.isOwner,
-                       face.captureQuality < config.minStrangerVerdictQuality,
+                       (face.captureQuality ?? 0) < config.minStrangerVerdictQuality,
                        trackAge < config.lowQualityStrangerGrace {
                         // 低画质帧（如摄像头刚启动、曝光未稳）算出的特征不可靠：
                         // 不写回陌生人结论，保留原有缓存，下一帧重验

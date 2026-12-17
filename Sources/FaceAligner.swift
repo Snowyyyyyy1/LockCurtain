@@ -50,8 +50,8 @@ public struct DetectedFace: Sendable, Equatable {
     public let topLeftBoundingBox: CGRect
     /// 人脸宽度占画面宽度比例（0...1）
     public let widthRatio: Double
-    /// Vision 抓拍质量分（0...1）
-    public let captureQuality: Float
+    /// Vision 抓拍质量分（0...1）；nil 表示本帧没有为这张脸做细节分析（见 detectFaces 的 detailFor）
+    public let captureQuality: Float?
     /// 水平偏航角（弧度，nil 表示当前系统/观测未给出）
     public let yaw: Double?
     /// 俯仰角（弧度，nil 表示当前系统/观测未给出）
@@ -65,7 +65,7 @@ public struct DetectedFace: Sendable, Equatable {
 
     public init(
         boundingBox: CGRect,
-        captureQuality: Float,
+        captureQuality: Float?,
         yaw: Double?,
         pitch: Double?,
         roll: Double?,
@@ -73,12 +73,7 @@ public struct DetectedFace: Sendable, Equatable {
         imageSize: CGSize
     ) {
         self.boundingBox = boundingBox
-        self.topLeftBoundingBox = CGRect(
-            x: boundingBox.origin.x,
-            y: 1.0 - boundingBox.origin.y - boundingBox.size.height,
-            width: boundingBox.size.width,
-            height: boundingBox.size.height
-        )
+        self.topLeftBoundingBox = FaceAligner.topLeft(boundingBox)
         self.widthRatio = Double(boundingBox.size.width)
         self.captureQuality = captureQuality
         self.yaw = yaw
@@ -109,6 +104,11 @@ public final class FaceAligner: @unchecked Sendable {
     private let ciContext: CIContext
     private let srgbColorSpace = CGColorSpaceCreateDeviceRGB()
 
+    /// Vision 左下角原点归一化框 → 左上角原点归一化框
+    public static func topLeft(_ box: CGRect) -> CGRect {
+        CGRect(x: box.origin.x, y: 1.0 - box.origin.y - box.size.height, width: box.size.width, height: box.size.height)
+    }
+
     public init() {
         self.ciContext = CIContext(options: [
             .useSoftwareRenderer: false,
@@ -121,30 +121,36 @@ public final class FaceAligner: @unchecked Sendable {
     // --------------------------------------------------------------------------
 
     /// 对 CVPixelBuffer 执行人脸检测、5 点关键点提取与质量打分
+    ///
+    /// - Parameter detailFor: 拿到人脸框（左上角原点归一化）后回调，返回需要关键点与质量分的下标。
+    ///   为 nil 时全部分析。主人身份有缓存时大多数帧只需要框，跳过细节分析能省掉大半 Vision 开销
     public func detectFaces(
         in pixelBuffer: CVPixelBuffer,
-        orientation: CGImagePropertyOrientation = .up
+        orientation: CGImagePropertyOrientation = .up,
+        detailFor: (([CGRect]) -> IndexSet)? = nil
     ) throws -> [DetectedFace] {
         let width = CVPixelBufferGetWidth(pixelBuffer)
         let height = CVPixelBufferGetHeight(pixelBuffer)
         let size = orientedSize(CGSize(width: width, height: height), orientation: orientation)
         let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: orientation, options: [:])
-        return try runDetectionPipeline(handler: handler, imageSize: size)
+        return try runDetectionPipeline(handler: handler, imageSize: size, detailFor: detailFor)
     }
 
     /// 对 CGImage 执行人脸检测、5 点关键点提取与质量打分（离线测试与图片入库使用）
     public func detectFaces(
         in cgImage: CGImage,
-        orientation: CGImagePropertyOrientation = .up
+        orientation: CGImagePropertyOrientation = .up,
+        detailFor: (([CGRect]) -> IndexSet)? = nil
     ) throws -> [DetectedFace] {
         let size = orientedSize(CGSize(width: cgImage.width, height: cgImage.height), orientation: orientation)
         let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation, options: [:])
-        return try runDetectionPipeline(handler: handler, imageSize: size)
+        return try runDetectionPipeline(handler: handler, imageSize: size, detailFor: detailFor)
     }
 
     private func runDetectionPipeline(
         handler: VNImageRequestHandler,
-        imageSize: CGSize
+        imageSize: CGSize,
+        detailFor: (([CGRect]) -> IndexSet)?
     ) throws -> [DetectedFace] {
         // 第一阶段：先做轻量人脸框与头姿检测，无人脸时直接短路退出
         let rectRequest = VNDetectFaceRectanglesRequest()
@@ -153,22 +159,42 @@ public final class FaceAligner: @unchecked Sendable {
             return []
         }
 
-        // 第二阶段：复用第一阶段的人脸框，并行提取 5 点关键点与抓拍质量
-        let landmarksRequest = VNDetectFaceLandmarksRequest()
-        landmarksRequest.inputFaceObservations = rectObservations
+        // 第二阶段：只对调用方要的脸提取 5 点关键点与抓拍质量（复用第一阶段的人脸框）
+        let detailIndices: IndexSet = detailFor.map { pick in
+            pick(rectObservations.map { Self.topLeft($0.boundingBox) })
+        } ?? IndexSet(integersIn: rectObservations.indices)
+        let detailObservations = detailIndices.compactMap {
+            rectObservations.indices.contains($0) ? rectObservations[$0] : nil
+        }
 
-        let qualityRequest = VNDetectFaceCaptureQualityRequest()
-        qualityRequest.inputFaceObservations = rectObservations
-
-        try handler.perform([landmarksRequest, qualityRequest])
-
-        let landmarkResults = landmarksRequest.results ?? []
-        let qualityResults = qualityRequest.results ?? []
+        var landmarkResults: [VNFaceObservation] = []
+        var qualityResults: [VNFaceObservation] = []
+        if !detailObservations.isEmpty {
+            let landmarksRequest = VNDetectFaceLandmarksRequest()
+            landmarksRequest.inputFaceObservations = detailObservations
+            let qualityRequest = VNDetectFaceCaptureQualityRequest()
+            qualityRequest.inputFaceObservations = detailObservations
+            try handler.perform([landmarksRequest, qualityRequest])
+            landmarkResults = landmarksRequest.results ?? []
+            qualityResults = qualityRequest.results ?? []
+        }
 
         // 按 boundingBox 就近关联同一张人脸的三路结果
         return rectObservations.enumerated().map { index, rectObs in
-            let lmObs = matchObservation(for: rectObs, in: landmarkResults, fallbackIndex: index)
-            let qObs = matchObservation(for: rectObs, in: qualityResults, fallbackIndex: index)
+            guard detailIndices.contains(index) else {
+                return DetectedFace(
+                    boundingBox: rectObs.boundingBox,
+                    captureQuality: nil,
+                    yaw: rectObs.yaw?.doubleValue,
+                    pitch: rectObs.pitch?.doubleValue,
+                    roll: rectObs.roll?.doubleValue,
+                    landmarks: nil,
+                    imageSize: imageSize
+                )
+            }
+            let detailIndex = detailObservations.firstIndex(where: { $0.uuid == rectObs.uuid }) ?? index
+            let lmObs = matchObservation(for: rectObs, in: landmarkResults, fallbackIndex: detailIndex)
+            let qObs = matchObservation(for: rectObs, in: qualityResults, fallbackIndex: detailIndex)
             let landmarks = lmObs.flatMap { Self.extractFivePoints(from: $0, imageSize: imageSize) }
             let quality = qObs?.faceCaptureQuality ?? 0.5
 

@@ -327,10 +327,10 @@ func runCompare(opts: CLIOptions) throws {
     print("=== 人脸相似度对比 ===")
     print(String(format: "图 A: %@ (dim=%d, norm=%.5f, quality=%.3f, yaw=%@, pitch=%@, align=%.1fms, embed=%.2fms)",
                  opts.positional[0], a.embedding.count, FaceEmbedder.l2Norm(a.embedding),
-                 a.face.captureQuality, degreesString(a.face.yaw), degreesString(a.face.pitch), a.alignMs, a.embedMs))
+                 (a.face.captureQuality ?? 0), degreesString(a.face.yaw), degreesString(a.face.pitch), a.alignMs, a.embedMs))
     print(String(format: "图 B: %@ (dim=%d, norm=%.5f, quality=%.3f, yaw=%@, pitch=%@, align=%.1fms, embed=%.2fms)",
                  opts.positional[1], b.embedding.count, FaceEmbedder.l2Norm(b.embedding),
-                 b.face.captureQuality, degreesString(b.face.yaw), degreesString(b.face.pitch), b.alignMs, b.embedMs))
+                 (b.face.captureQuality ?? 0), degreesString(b.face.yaw), degreesString(b.face.pitch), b.alignMs, b.embedMs))
     print(String(format: "余弦相似度: %.4f (阈值 %.2f -> %@)",
                  sim, opts.threshold, sim >= opts.threshold ? "同一人 MATCH" : "不同人 NON-MATCH"))
 }
@@ -350,7 +350,7 @@ func runMatrix(opts: CLIOptions) throws {
         items.append((name, res.face, res.embedding))
         print(String(format: "  [%@] dim=%d norm=%.5f w=%.3f quality=%.3f yaw=%@ pitch=%@ align=%.1fms embed=%.2fms",
                      name, res.embedding.count, FaceEmbedder.l2Norm(res.embedding),
-                     res.face.widthRatio, res.face.captureQuality,
+                     res.face.widthRatio, (res.face.captureQuality ?? 0),
                      degreesString(res.face.yaw), degreesString(res.face.pitch), res.alignMs, res.embedMs))
     }
 
@@ -385,7 +385,7 @@ func runReplay(opts: CLIOptions) throws {
         embedding: ownerInfo.embedding,
         role: .primary,
         label: "离线主人模板",
-        captureQuality: ownerInfo.face.captureQuality,
+        captureQuality: (ownerInfo.face.captureQuality ?? 0),
         modelIdentifier: "w600k_mbf_v1"
     )
 
@@ -449,16 +449,16 @@ final class EnrollmentCaptureDelegate: NSObject, AVCaptureVideoDataOutputSampleB
         guard let faces = try? aligner.detectFaces(in: pb), faces.count == 1,
               let face = faces.first,
               face.widthRatio >= 0.12,
-              face.captureQuality >= 0.35,
+              (face.captureQuality ?? 0) >= 0.35,
               let aligned = aligner.alignFace(in: pb, face: face),
               let emb = try? embedder.extractEmbedding(from: aligned) else {
             return
         }
 
         lastCaptureAt = now
-        collected.append((emb, face.captureQuality))
+        collected.append((emb, (face.captureQuality ?? 0)))
         print(String(format: "  已采集样本 %d/%d (quality=%.3f, yaw=%@, pitch=%@)",
-                     collected.count, targetSamples, face.captureQuality,
+                     collected.count, targetSamples, (face.captureQuality ?? 0),
                      degreesString(face.yaw), degreesString(face.pitch)))
 
         if collected.count >= targetSamples {
