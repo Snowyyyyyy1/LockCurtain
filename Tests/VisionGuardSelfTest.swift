@@ -258,6 +258,65 @@ do {
 // ==============================================================================
 // 5. OwnerProfileStore 模板读写与权限校验
 // ==============================================================================
+print("== 5b. 自动学习（FaceTemplateLearner）==")
+do {
+    func unit(_ v: [Float]) -> [Float] { FaceEmbedder.l2Normalize(v)! }
+    let anchor = ReferenceEmbedding(id: UUID(), label: "正面", vector: [1, 0, 0, 0])
+    let now = Date()
+    func sample(_ v: [Float], q: Float = 0.6, yaw: Double = 0, faces: Int = 1, shielding: Bool = false) -> FaceLearningSample {
+        FaceLearningSample(embedding: v, quality: q, yaw: yaw, pitch: 0, faceCount: faces, isShielding: shielding)
+    }
+    func decide(_ s: FaceLearningSample, learned: [FaceTemplate] = [], last: Date? = nil) -> FaceLearningDecision {
+        FaceTemplateLearner.decide(sample: s, anchors: [anchor], learned: learned, lastLearnedAt: last, now: now)
+    }
+    func isSkip(_ d: FaceLearningDecision) -> Bool { if case .skip = d { return true }; return false }
+
+    let mid = unit([0.62, 0.78, 0, 0])   // 锚点分 0.62：认得出但不算稳，值得学
+    check(isSkip(decide(sample(unit([0.95, 0.31, 0, 0])))), "锚点已覆盖（≥0.85）的样本不学")
+    if case .add(_, nil) = decide(sample(mid)) { check(true, "锚点认可、高把握的新外观新增学习模板") }
+    else { check(false, "锚点认可、高把握的新外观新增学习模板") }
+    check(isSkip(decide(sample(unit([0.40, 0.92, 0, 0])))), "锚点分不足 0.50 的样本不学（防链式漂移）")
+    check(isSkip(decide(sample(mid, q: 0.3))), "画质不足不学")
+    check(isSkip(decide(sample(mid, yaw: 0.5))), "侧脸不学")
+    check(isSkip(decide(sample(mid, faces: 2))), "画面里有别人时不学")
+    check(isSkip(decide(sample(mid, shielding: true))), "遮挡期间不学")
+    check(isSkip(decide(sample(mid), last: now.addingTimeInterval(-30))), "两分钟内不重复学习")
+
+    let learnedT = FaceTemplate(role: .learned, label: "自动学习", embedding: mid, captureQuality: 0.6,
+                                modelIdentifier: "test_v1", updatedAt: now.addingTimeInterval(-600), updateCount: 1)
+    let near = unit([0.60, 0.79, 0.1, 0])
+    if case .merge(let id, let v) = decide(sample(near), learned: [learnedT]) {
+        check(id == learnedT.id && FaceEmbedder.cosineSimilarity(v, anchor.vector) >= 0.5,
+              "相近样本合并进已有学习模板，且仍贴近锚点")
+    } else { check(false, "相近样本合并进已有学习模板，且仍贴近锚点") }
+
+    let full = (0..<3).map { i in
+        FaceTemplate(role: .learned, label: "自动学习",
+                     embedding: unit([0.7, 0, 0.71, 0].enumerated().map { $0.offset == 3 ? Float(i) * 0.3 : $0.element }),
+                     captureQuality: 0.6, modelIdentifier: "test_v1",
+                     updatedAt: now.addingTimeInterval(-Double(1000 * (i + 1))), updateCount: 1)
+    }
+    if case .add(_, let replacing) = decide(sample(mid), learned: full) {
+        check(replacing == full[2].id, "学习模板已满时替换最久没更新的")
+    } else { check(false, "学习模板已满时替换最久没更新的") }
+
+    // 存储：学习、重置、重录正面
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("lc-learn-\(UUID().uuidString).json")
+    defer { try? FileManager.default.removeItem(at: url) }
+    let store = try OwnerProfileStore(backend: .file(url))
+    _ = try store.addTemplate(embedding: [1, 0, 0, 0], role: .primary, label: "正面", modelIdentifier: "test_v1")
+    try store.applyLearning(.add(vector: mid, replacing: nil), modelIdentifier: "test_v1", quality: 0.6)
+    check(store.learnedTemplates(matchingModel: "test_v1").count == 1
+          && store.anchorEmbeddings(matchingModel: "test_v1").count == 1, "学习模板与锚点分开存取")
+    check(store.referenceEmbeddings(matchingModel: "test_v1").count == 2, "比对时学习模板一起参与")
+    try store.clearLearned()
+    check(store.learnedTemplates(matchingModel: "test_v1").isEmpty
+          && store.anchorEmbeddings(matchingModel: "test_v1").count == 1, "重置自动学习只清学习模板")
+    try store.applyLearning(.add(vector: mid, replacing: nil), modelIdentifier: "test_v1", quality: 0.6)
+    _ = try store.addTemplate(embedding: [0.9, 0.1, 0, 0], role: .primary, label: "正面", modelIdentifier: "test_v1")
+    check(store.learnedTemplates(matchingModel: "test_v1").isEmpty, "重录正面时作废旧锚点下学到的模板")
+}
+
 print("== 5. OwnerProfileStore 持久化 ==")
 do {
     let tmpURL = FileManager.default.temporaryDirectory

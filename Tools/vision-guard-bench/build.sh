@@ -12,6 +12,7 @@ xcrun swiftc -O \
   "$ROOT/Sources/AntiPeepTypes.swift" \
   "$ROOT/Sources/FaceAligner.swift" \
   "$ROOT/Sources/FaceEmbedder.swift" \
+  "$ROOT/Sources/FaceTemplateLearner.swift" \
   "$ROOT/Sources/OwnerProfileStore.swift" \
   "$ROOT/Sources/VisionGuardEngine.swift"
 

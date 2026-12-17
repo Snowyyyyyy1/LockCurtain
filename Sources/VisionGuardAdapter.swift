@@ -319,16 +319,40 @@ public final class VisionGuardAdapter: VisionGuardSource {
         return FileManager.default.fileExists(atPath: url.path)
     }
 
+    /// 有录入模板才算可用（自动学习的模板不能单独撑起识别）
     public var hasTemplates: Bool {
-        !profileStore.referenceEmbeddings(matchingModel: config.modelIdentifier).isEmpty
+        !profileStore.anchorEmbeddings(matchingModel: config.modelIdentifier).isEmpty
     }
 
+    /// 录入的模板条数（不含自动学习的）
     public var templateCount: Int {
-        profileStore.profile.templates.count
+        profileStore.profile.templates.filter { $0.role != .learned }.count
     }
 
     public var templateLabels: [String] {
-        profileStore.profile.templates.map(\.label)
+        profileStore.profile.templates.filter { $0.role != .learned }.map(\.label)
+    }
+
+    /// 自动学习的模板条数与累计学习次数
+    public var learnedTemplateCount: Int {
+        profileStore.learnedTemplates(matchingModel: config.modelIdentifier).count
+    }
+
+    public var learnedUpdateCount: Int {
+        profileStore.learnedTemplates(matchingModel: config.modelIdentifier).reduce(0) { $0 + ($1.updateCount ?? 0) }
+    }
+
+    /// 清空自动学习的模板（学歪了时让用户一键回到只用录入模板）
+    @discardableResult
+    public func resetLearnedTemplates() -> Result<Void, Error> {
+        do {
+            try profileStore.clearLearned()
+            onStatusUpdate?()
+            return .success(())
+        } catch {
+            lastError = error.localizedDescription
+            return .failure(error)
+        }
     }
 
     /// 优先从 App Bundle Resources 查找已打包模型，其次回退到源码目录 Models/
@@ -690,6 +714,8 @@ public final class VisionGuardAdapter: VisionGuardSource {
             "modelAvailable": isModelAvailable,
             "templateCount": templateCount,
             "templateLabels": templateLabels,
+            "learnedTemplateCount": learnedTemplateCount,
+            "learnedUpdateCount": learnedUpdateCount,
             "visionState": state.stateName,
             "lastFaceCount": latestDiagnostics?.faces.count ?? 0,
             "lastThreatCount": latestDiagnostics?.activeThreatCount ?? 0,

@@ -11,12 +11,15 @@ import Security
 public enum FaceTemplateRole: String, Codable, Sendable, Equatable {
     case primary
     case alternate
+    /// 认出主人时自动学到的模板（见 FaceTemplateLearner）；录入的 primary / alternate 是它的锚点
+    case learned
 
     /// 各入口（菜单、录入窗、socket）统一用的模板标签；同角色同标签的备用模板会互相替换
     public var defaultLabel: String {
         switch self {
         case .primary: return "正面"
         case .alternate: return "戴眼镜"
+        case .learned: return "自动学习"
         }
     }
 }
@@ -30,6 +33,9 @@ public struct FaceTemplate: Codable, Sendable, Equatable, Identifiable {
     public let captureQuality: Float
     public let modelIdentifier: String
     public let createdAt: Date
+    /// 学习模板最后一次合并新样本的时间与累计合并次数（录入模板为 nil；可选字段，旧档案照常解码）
+    public let updatedAt: Date?
+    public let updateCount: Int?
 
     public init(
         id: UUID = UUID(),
@@ -38,7 +44,9 @@ public struct FaceTemplate: Codable, Sendable, Equatable, Identifiable {
         embedding: [Float],
         captureQuality: Float,
         modelIdentifier: String,
-        createdAt: Date = Date()
+        createdAt: Date = Date(),
+        updatedAt: Date? = nil,
+        updateCount: Int? = nil
     ) {
         self.id = id
         self.role = role
@@ -47,7 +55,11 @@ public struct FaceTemplate: Codable, Sendable, Equatable, Identifiable {
         self.captureQuality = captureQuality
         self.modelIdentifier = modelIdentifier
         self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.updateCount = updateCount
     }
+
+    public var lastUpdatedAt: Date { updatedAt ?? createdAt }
 
     public var referenceEmbedding: ReferenceEmbedding {
         ReferenceEmbedding(id: id, label: label, vector: embedding)
@@ -199,7 +211,10 @@ public final class OwnerProfileStore {
         }
 
         if role == .primary {
-            next.templates.removeAll { $0.role == .primary && $0.modelIdentifier == modelIdentifier }
+            // 重录正面：旧锚点下学到的模板一起作废
+            next.templates.removeAll {
+                ($0.role == .primary || $0.role == .learned) && $0.modelIdentifier == modelIdentifier
+            }
             next.templates.insert(template, at: 0)
         } else {
             // 同名备用模板（如重复录「戴眼镜」）替换旧的，不无限追加；模板越多每帧比对越慢
@@ -211,6 +226,61 @@ public final class OwnerProfileStore {
         try saveToBackendLocked(next)
         cachedProfile = next
         return template
+    }
+
+    /// 录入的锚点模板（不含自动学习的）
+    public func anchorEmbeddings(matchingModel modelIdentifier: String?) -> [ReferenceEmbedding] {
+        profile.templates
+            .filter { $0.role != .learned && (modelIdentifier == nil || $0.modelIdentifier == modelIdentifier) }
+            .map(\.referenceEmbedding)
+    }
+
+    /// 自动学习的模板
+    public func learnedTemplates(matchingModel modelIdentifier: String?) -> [FaceTemplate] {
+        profile.templates.filter {
+            $0.role == .learned && (modelIdentifier == nil || $0.modelIdentifier == modelIdentifier)
+        }
+    }
+
+    /// 执行 FaceTemplateLearner 的决定并落盘；skip 时什么也不做
+    public func applyLearning(_ decision: FaceLearningDecision, modelIdentifier: String, quality: Float) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        var next = cachedProfile
+        let now = Date()
+        switch decision {
+        case .skip:
+            return
+        case .merge(let id, let vector):
+            guard let i = next.templates.firstIndex(where: { $0.id == id }) else { return }
+            let old = next.templates[i]
+            next.templates[i] = FaceTemplate(
+                id: old.id, role: .learned, label: old.label, embedding: vector,
+                captureQuality: max(old.captureQuality, quality), modelIdentifier: old.modelIdentifier,
+                createdAt: old.createdAt, updatedAt: now, updateCount: (old.updateCount ?? 0) + 1
+            )
+        case .add(let vector, let replacing):
+            if let replacing { next.templates.removeAll { $0.id == replacing } }
+            next.templates.append(FaceTemplate(
+                role: .learned, label: FaceTemplateRole.learned.defaultLabel, embedding: vector,
+                captureQuality: quality, modelIdentifier: modelIdentifier,
+                updatedAt: now, updateCount: 1
+            ))
+        }
+        next.updatedAt = now
+        try saveToBackendLocked(next)
+        cachedProfile = next
+    }
+
+    /// 清空自动学习的模板，录入模板保留
+    public func clearLearned() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        var next = cachedProfile
+        next.templates.removeAll { $0.role == .learned }
+        next.updatedAt = Date()
+        try saveToBackendLocked(next)
+        cachedProfile = next
     }
 
     /// 删除指定模板

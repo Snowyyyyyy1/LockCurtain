@@ -56,6 +56,8 @@ public struct VisionGuardConfig: Sendable, Equatable {
     public var lowQualityStrangerGrace: TimeInterval = 1.0
     /// 主人离开超时时长（默认 5.0s）
     public var ownerAbsentTimeout: TimeInterval = 5.0
+    /// 认出主人时自动学习外观变化（像 Face ID）；nil 关闭学习
+    public var learningPolicy: FaceLearningPolicy? = FaceLearningPolicy()
     /// 主人档案模型标识（为空表示接受全部已录入模板）
     public var modelIdentifier: String? = "w600k_mbf_v1"
 
@@ -883,6 +885,34 @@ public final class VisionGuardEngine: NSObject, AVCaptureVideoDataOutputSampleBu
     // MARK: - AVCaptureVideoDataOutputSampleBufferDelegate
     // --------------------------------------------------------------------------
 
+    /// 认出主人后交给 FaceTemplateLearner 判断要不要学；学习失败不影响识别
+    private func learnFromOwnerMatch(embedding: [Float], face: DetectedFace, faceCount: Int) {
+        guard let policy = config.learningPolicy else { return }
+        let model = config.modelIdentifier
+        let learned = profileStore.learnedTemplates(matchingModel: model)
+        let decision = FaceTemplateLearner.decide(
+            sample: FaceLearningSample(
+                embedding: embedding,
+                quality: face.captureQuality ?? 0,
+                yaw: face.yaw,
+                pitch: face.pitch,
+                faceCount: faceCount,
+                isShielding: currentState.isPeepingSuspected || currentState.isPeepingConfirmed
+            ),
+            anchors: profileStore.anchorEmbeddings(matchingModel: model),
+            learned: learned,
+            lastLearnedAt: learned.map(\.lastUpdatedAt).max(),
+            now: Date(),
+            policy: policy
+        )
+        if case .skip = decision { return }
+        do {
+            try profileStore.applyLearning(decision, modelIdentifier: model ?? "w600k_mbf_v1", quality: face.captureQuality ?? 0)
+        } catch {
+            NSLog("VisionGuardEngine: learning save failed: %@", error.localizedDescription)
+        }
+    }
+
     /// 让摄像头出帧节奏跟上处理节奏：空闲 0.4s 处理一帧时，不必让传感器按 30fps 出帧再在回调里扔掉。
     /// 出帧比处理快 1.5 倍，节流器到点时总有新帧可用
     private func matchCameraFrameRate(toInterval interval: TimeInterval) {
@@ -1072,6 +1102,9 @@ public final class VisionGuardEngine: NSObject, AVCaptureVideoDataOutputSampleBu
                             staticEmbeddingSimilarityThreshold: config.staticEmbeddingSimilarityThreshold,
                             at: timestamp
                         )
+                        if match.isOwner {
+                            learnFromOwnerMatch(embedding: embedding, face: face, faceCount: detectedFaces.count)
+                        }
                     }
                 } else {
                     alignedOK = false

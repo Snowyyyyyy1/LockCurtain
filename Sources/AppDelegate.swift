@@ -52,7 +52,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         snapshotAntiPeep: { [weak self] in
             self?.makeAntiPeepPanelSnapshot() ?? AntiPeepPanelSnapshot(
                 isGuardWanted: false, isCameraRunning: false, isSuspendedBySystem: false,
-                isEnrolling: false, enrollingProgress: "", hasTemplates: false, templateCount: 0,
+                isEnrolling: false, enrollingProgress: "", hasTemplates: false, templateCount: 0, learnedUpdateCount: 0,
                 isPaused: false, pauseRemainingMinutes: 0, manualOverride: false,
                 phase: .disabled, visionState: .idle, faceCount: 0, threatCount: 0,
                 ownerPresent: false, bestOwnerScore: nil, ownerThreshold: 0.42,
@@ -242,6 +242,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return await enrollReply(role: .primary)
         case "enroll-owner-alt":
             return await enrollReply(role: .alternate)
+        case "reset-learned":
+            if case .failure(let error) = visionGuard.resetLearnedTemplates() {
+                return await failureReply(error)
+            }
+            return await statusWithAntiPeep()
         case "clear-owner":
             switch visionGuard.clearOwnerTemplates() {
             case .success:
@@ -306,6 +311,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             enrollingProgress: visionGuard.enrollingProgress,
             hasTemplates: visionGuard.hasTemplates,
             templateCount: visionGuard.templateCount,
+            learnedUpdateCount: visionGuard.learnedUpdateCount,
             isPaused: antiPeep.isPaused,
             pauseRemainingMinutes: pauseMins,
             manualOverride: antiPeep.manualOverride,
@@ -618,6 +624,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         _ = add("录入主人面容（正面）", #selector(enrollOwnerPrimary), enabled: !visionGuard.isEnrolling)
         _ = add("追加面容模板（如戴眼镜）", #selector(enrollOwnerAlternate), enabled: !visionGuard.isEnrolling && visionGuard.hasTemplates)
+        _ = add("重置自动学习的面容", #selector(resetLearnedFaces), enabled: visionGuard.learnedTemplateCount > 0)
         _ = add("清除已录入面容模板", #selector(clearOwnerTemplates), enabled: !visionGuard.isEnrolling && visionGuard.hasTemplates)
         let debugItem = add(debugMonitor.isOpen ? "关闭实时视觉调试窗" : "打开实时视觉调试窗", #selector(toggleDebugMonitor))
         debugItem.state = debugMonitor.isOpen ? .on : .off
@@ -823,6 +830,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func openEnrollWindow(role: FaceTemplateRole) {
         faceEnrollWindow.show(role: role, label: role.defaultLabel)
+    }
+
+    @objc private func resetLearnedFaces() {
+        switch visionGuard.resetLearnedTemplates() {
+        case .success:
+            AntiPeepHUD.shared.show(.info, title: "已重置自动学习的面容", detail: "之后只用录入的模板识别，并重新开始学习", symbolName: "arrow.counterclockwise")
+        case .failure(let error):
+            AntiPeepHUD.shared.show(.error, title: "重置失败", detail: error.localizedDescription)
+        }
     }
 
     @objc private func clearOwnerTemplates() {

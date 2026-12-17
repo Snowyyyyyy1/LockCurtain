@@ -165,6 +165,6 @@ cat <<'USAGE'
   open LockCurtain.app                       # 运行；已在运行时再打开一次会弹出设置窗口
   open -n LockCurtain.app --args --status    # 查看系统权限（一次性进程）
   open -n LockCurtain.app --args --capture   # 抓取壁纸（一次性进程）
-  LockCurtain.app/Contents/MacOS/LockCurtain --send away|hide|guard-on|guard-off|enroll-owner|clear-owner|peek-on|peek-off|status|settings
+  LockCurtain.app/Contents/MacOS/LockCurtain --send away|hide|guard-on|guard-off|enroll-owner|reset-learned|clear-owner|peek-on|peek-off|status|settings
   调试版（./build.sh --debug）把上面的 LockCurtain.app 换成 "LockCurtain Debug.app"
 USAGE

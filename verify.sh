@@ -26,7 +26,7 @@ selftest PairingCryptoSelfTest CPace.swift PairingCrypto.swift PairingAuthority.
 selftest PhoneNetSelfTest CPace.swift PairingCrypto.swift PairingAuthority.swift LiftGate.swift ReconnectPolicy.swift PairingSelfTest.swift PhoneNetwork.swift PhoneNetClient.swift
 selftest PhonePairingSelfTest CPace.swift PairingCrypto.swift PairingAuthority.swift LiftGate.swift ReconnectPolicy.swift PhoneNetwork.swift PhoneNetClient.swift PhonePairing.swift
 selftest SleepLogSelfTest SleepLog.swift IntervalSet.swift SleepLedger.swift SleepBlockers.swift ProcessTable.swift
-selftest VisionGuardSelfTest AntiPeepTypes.swift AntiPeepCoordinator.swift FaceAligner.swift FaceEmbedder.swift OwnerProfileStore.swift VisionGuardEngine.swift VisionGuardAdapter.swift
+selftest VisionGuardSelfTest AntiPeepTypes.swift AntiPeepCoordinator.swift FaceAligner.swift FaceEmbedder.swift FaceTemplateLearner.swift OwnerProfileStore.swift VisionGuardEngine.swift VisionGuardAdapter.swift
 
 echo "== build.sh"
 ./build.sh

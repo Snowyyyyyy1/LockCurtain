@@ -447,7 +447,7 @@ final class OverlayController: AntiPeepOverlaySink {
             }
         case "hide":    await safeHide()
         case "status":  break
-        default:        return ["ok": false, "error": "未知命令 \(cmd)，可用：away / preview / guard-on / guard-off / enroll-owner / clear-owner / peek-on / peek-off / peek-pause / peek-resume / hide / status"]
+        default:        return ["ok": false, "error": "未知命令 \(cmd)，可用：away / preview / guard-on / guard-off / enroll-owner / enroll-owner-alt / reset-learned / clear-owner / peek-on / peek-off / peek-pause / peek-resume / hide / status"]
         }
         var s: [String: Any] = ["ok": true, "running": true,
                                 "mode": mode.map(\.rawValue) ?? "none",

@@ -22,6 +22,8 @@ struct AntiPeepPanelSnapshot {
     let enrollingProgress: String
     let hasTemplates: Bool
     let templateCount: Int
+    /// 认出主人时累计自动学习的次数
+    let learnedUpdateCount: Int
     let isPaused: Bool
     let pauseRemainingMinutes: Int
     let manualOverride: Bool
@@ -269,7 +271,7 @@ private struct AntiPeepCard: View {
                             .font(.system(size: 14, weight: .semibold))
                         statusPill(text: info.text, color: info.color)
                     }
-                    Text(snapshot.hasTemplates ? "已录入 \(snapshot.templateCount) 条模板" : "未录入主人面容")
+                    Text(templateSummary)
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
@@ -645,5 +647,14 @@ private struct LegendItem: View {
             Text(duration(seconds)).font(.system(size: 12, weight: .medium).monospacedDigit())
         }
         .lineLimit(1)
+    }
+}
+
+extension AntiPeepCard {
+    /// 「已录入 2 条模板 · 已自动学习 5 次」：让用户知道识别在随使用变准
+    var templateSummary: String {
+        guard snapshot.hasTemplates else { return "未录入主人面容" }
+        let base = "已录入 \(snapshot.templateCount) 条模板"
+        return snapshot.learnedUpdateCount > 0 ? base + " · 已自动学习 \(snapshot.learnedUpdateCount) 次" : base
     }
 }
