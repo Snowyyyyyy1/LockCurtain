@@ -2,9 +2,11 @@
 //
 // [INPUT]: 依赖 AppKit、QuartzCore、SkyLightSpace、OverlayWindow、ScreenLayoutChange、
 //          AntiPeepPresentation、AntiPeepPolicy
-// [OUTPUT]: 导出 LiveBlurEngine、LiveBlurCurtainView、PeekingWindowPool
+// [OUTPUT]: 导出 LiveBlurEngine、LiveBlurCurtainView、PeekingPanel、PeekingWindowPool
 // [POS]: 防偷窥模式（.peeking）的渲染与窗口生命周期承载层，由 OverlayController 持有并配合
-//        ScreenChangeCoalescer 维持多屏常驻零抖动池；不依赖屏幕录制权限
+//        ScreenChangeCoalescer 维持多屏常驻零抖动池；不依赖屏幕录制权限。
+//        按反应方式画模糊 / 压暗 / 只提醒，在旁人方向的屏幕边缘亮光；遮挡期间 30Hz 轮询
+//        ⌃⌥（临时看清）与鼠标位置（只在「这是我」按钮上接点击，其余穿透）
 // [PROTOCOL]: Update this header on change
 
 import AppKit
@@ -37,6 +39,10 @@ final class LiveBlurCurtainView: NSView {
 
     private var backdropLayer: CALayer?
     private let tintLayer = CALayer()
+    /// 旁人方向的屏幕边缘亮光：容器跟提示条一起淡入淡出，里面的渐变层做呼吸
+    private let glowContainer = CALayer()
+    private let glowLayer = CAGradientLayer()
+    private var glowDirection: PeepDirection?
     private var fallbackEffectView: NSVisualEffectView?
     private let bannerView = PeepBannerView()
     private var bannerTopConstraint: NSLayoutConstraint?
@@ -45,7 +51,11 @@ final class LiveBlurCurtainView: NSView {
     private var animationGeneration: UInt64 = 0
 
     /// 重度模糊时的轻微磨砂压暗透明度（避免纯白页面刺眼，同时增强防偷窥不可读性）
-    private static let maxTintOpacity: Float = 0.14
+    static let blurTintOpacity: Float = 0.14
+    /// 边缘亮光的宽度（占屏幕短边的比例，上下限 pt）
+    private static let glowFraction: CGFloat = 0.11
+    private static let glowRange: ClosedRange<CGFloat> = 90...180
+    private static let glowPulseKey = "peepGlowPulse"
     private static let blurKeyPath = "filters.gaussianBlur.inputRadius"
     private static let blurAnimKey = "liveBlurRadiusAnim"
     private static let tintAnimKey = "liveBlurTintAnim"
@@ -78,9 +88,17 @@ final class LiveBlurCurtainView: NSView {
         }
 
         tintLayer.frame = bounds
-        tintLayer.backgroundColor = NSColor.black.withAlphaComponent(CGFloat(Self.maxTintOpacity)).cgColor
+        tintLayer.backgroundColor = NSColor.black.cgColor
         tintLayer.opacity = 0
         layer?.addSublayer(tintLayer)
+
+        // 亮光在压暗层之上、提示条之下（提示条的 layer 随 addSubview 排在后面）
+        glowContainer.frame = bounds
+        glowContainer.opacity = 0
+        glowLayer.colors = [NSColor.systemOrange.withAlphaComponent(0.75).cgColor, NSColor.systemOrange.withAlphaComponent(0).cgColor]
+        glowLayer.isHidden = true
+        glowContainer.addSublayer(glowLayer)
+        layer?.addSublayer(glowContainer)
 
         bannerView.translatesAutoresizingMaskIntoConstraints = false
         bannerView.alphaValue = 0
@@ -99,7 +117,22 @@ final class LiveBlurCurtainView: NSView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    /// 只有「这是我」按钮接点击，其余区域点击穿透（窗口平时 ignoresMouseEvents，鼠标移到按钮上才放开）
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = convert(point, from: superview)
+        return bannerView.confirmButtonHit(convert(local, to: bannerView))
+    }
+
+    /// 「这是我」按钮在屏幕坐标里的位置；按钮没显示时为 nil
+    var confirmButtonScreenFrame: NSRect? {
+        guard let window, bannerView.alphaValue > 0.01 else { return nil }
+        return bannerView.confirmButtonRect.map { window.convertToScreen(bannerView.convert($0, to: nil)) }
+    }
+
+    var onConfirmOwner: (() -> Void)? {
+        get { bannerView.onConfirm }
+        set { bannerView.onConfirm = newValue }
+    }
 
     override func layout() {
         super.layout()
@@ -107,25 +140,70 @@ final class LiveBlurCurtainView: NSView {
         CATransaction.setDisableActions(true)
         backdropLayer?.frame = bounds
         tintLayer.frame = bounds
+        glowContainer.frame = bounds
+        layoutGlow()
         CATransaction.commit()
+    }
+
+    /// 在旁人方向的屏幕边缘亮光：左右两侧贴对应边，后方、正前方、未知贴顶边
+    func setGlowDirection(_ direction: PeepDirection?, reduceMotion: Bool) {
+        guard direction != glowDirection else { return }
+        glowDirection = direction
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        glowLayer.isHidden = direction == nil
+        layoutGlow()
+        CATransaction.commit()
+        glowLayer.removeAnimation(forKey: Self.glowPulseKey)
+        guard direction != nil, !reduceMotion else { return }
+        let pulse = CABasicAnimation(keyPath: "opacity")
+        pulse.fromValue = 0.55
+        pulse.toValue = 1.0
+        pulse.duration = 1.1
+        pulse.autoreverses = true
+        // 只呼吸几下引起注意，然后停在常亮：一直动会让整屏窗口每帧重新合成，费电
+        pulse.repeatCount = 3
+        pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        glowLayer.add(pulse, forKey: Self.glowPulseKey)
+    }
+
+    private func layoutGlow() {
+        guard let direction = glowDirection else { return }
+        let size = bounds.size
+        let depth = min(max(min(size.width, size.height) * Self.glowFraction, Self.glowRange.lowerBound),
+                        Self.glowRange.upperBound)
+        // layer 坐标原点在左下：startPoint 是最亮的一端
+        switch direction {
+        case .left:
+            glowLayer.frame = CGRect(x: 0, y: 0, width: depth, height: size.height)
+            glowLayer.startPoint = CGPoint(x: 0, y: 0.5); glowLayer.endPoint = CGPoint(x: 1, y: 0.5)
+        case .right:
+            glowLayer.frame = CGRect(x: size.width - depth, y: 0, width: depth, height: size.height)
+            glowLayer.startPoint = CGPoint(x: 1, y: 0.5); glowLayer.endPoint = CGPoint(x: 0, y: 0.5)
+        case .behind, .front, .unknown:
+            glowLayer.frame = CGRect(x: 0, y: size.height - depth, width: size.width, height: depth)
+            glowLayer.startPoint = CGPoint(x: 0.5, y: 1); glowLayer.endPoint = CGPoint(x: 0.5, y: 0)
+        }
     }
 
     func updateTopSafeInset(_ inset: CGFloat) {
         bannerTopConstraint?.constant = max(inset, 28) + 14
     }
 
-    func updateBanner(statusText: String, hintText: String, temporarilyCleared: Bool) {
+    func updateBanner(statusText: String, hintText: String, temporarilyCleared: Bool, offersConfirm: Bool) {
         if temporarilyCleared {
             bannerView.update(
                 iconName: "eye.fill",
                 statusText: "已临时清晰查看",
-                hintText: "松开快捷键恢复防偷窥模糊"
+                hintText: "松开 ⌃⌥ 恢复遮挡",
+                showsConfirm: false
             )
         } else {
             bannerView.update(
                 iconName: "eye.slash.fill",
                 statusText: statusText,
-                hintText: hintText
+                hintText: hintText,
+                showsConfirm: offersConfirm
             )
         }
     }
@@ -134,6 +212,7 @@ final class LiveBlurCurtainView: NSView {
     func animate(
         toRadius targetRadius: Double,
         referenceMaxRadius: Double,
+        tintOpacity: Float,
         bannerAlpha: CGFloat,
         duration: TimeInterval,
         easing: CAMediaTimingFunctionName,
@@ -145,9 +224,10 @@ final class LiveBlurCurtainView: NSView {
         let clampedRadius = max(0, targetRadius)
         let denom = max(referenceMaxRadius, 1)
         let normalized = min(1.0, max(0.0, clampedRadius / denom))
-        let targetTintOpacity = Float(normalized)
+        let targetTintOpacity = tintOpacity
         let effectiveDuration = reduceMotion ? 0 : max(0, duration)
         currentTargetRadius = clampedRadius
+        animateGlowContainer(to: bannerAlpha, duration: effectiveDuration)
 
         switch engine {
         case .backdropLayer:
@@ -185,9 +265,20 @@ final class LiveBlurCurtainView: NSView {
         }
         tintLayer.removeAnimation(forKey: Self.tintAnimKey)
         tintLayer.opacity = 0
+        glowContainer.opacity = 0
         CATransaction.commit()
+        setGlowDirection(nil, reduceMotion: true)
         fallbackEffectView?.alphaValue = 0
         bannerView.alphaValue = 0
+    }
+
+    /// 亮光容器跟提示条同步淡入淡出
+    private func animateGlowContainer(to alpha: CGFloat, duration: TimeInterval) {
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(duration)
+        if duration <= 0 { CATransaction.setDisableActions(true) }
+        glowContainer.opacity = Float(alpha)
+        CATransaction.commit()
     }
 
     // MARK: - 内部动画实现
@@ -345,6 +436,8 @@ private final class PeepBannerView: NSView {
     private let statusLabel = NSTextField(labelWithString: "")
     private let dotLabel = NSTextField(labelWithString: "·")
     private let hintLabel = NSTextField(labelWithString: "")
+    private let confirmButton = BannerButton(title: "这是我", target: nil, action: nil)
+    var onConfirm: (() -> Void)?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -370,7 +463,12 @@ private final class PeepBannerView: NSView {
         hintLabel.textColor = NSColor.white.withAlphaComponent(0.66)
         hintLabel.lineBreakMode = .byTruncatingTail
 
-        let stack = NSStackView(views: [iconView, statusLabel, dotLabel, hintLabel])
+        confirmButton.target = self
+        confirmButton.action = #selector(confirmTapped)
+        confirmButton.isHidden = true
+
+        let stack = NSStackView(views: [iconView, statusLabel, dotLabel, hintLabel, confirmButton])
+        stack.setCustomSpacing(12, after: hintLabel)
         stack.orientation = .horizontal
         stack.alignment = .centerY
         stack.spacing = 7
@@ -382,7 +480,7 @@ private final class PeepBannerView: NSView {
             iconView.widthAnchor.constraint(equalToConstant: 15),
             iconView.heightAnchor.constraint(equalToConstant: 15),
             stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
             stack.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
     }
@@ -391,26 +489,91 @@ private final class PeepBannerView: NSView {
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    func update(iconName: String, statusText: String, hintText: String) {
+    /// point 在本视图坐标里；落在「这是我」按钮上才返回按钮
+    func confirmButtonHit(_ point: NSPoint) -> NSView? {
+        guard let rect = confirmButtonRect, rect.contains(point) else { return nil }
+        return confirmButton
+    }
+
+    /// 「这是我」按钮在本视图坐标里的位置；按钮隐藏时为 nil
+    var confirmButtonRect: NSRect? {
+        confirmButton.isHidden ? nil : confirmButton.convert(confirmButton.bounds, to: self)
+    }
+
+    @objc private func confirmTapped() { onConfirm?() }
+
+    func update(iconName: String, statusText: String, hintText: String, showsConfirm: Bool) {
         iconView.image = NSImage(systemSymbolName: iconName, accessibilityDescription: statusText)
         statusLabel.stringValue = statusText
         let trimmedHint = hintText.trimmingCharacters(in: .whitespacesAndNewlines)
         hintLabel.stringValue = trimmedHint
         dotLabel.isHidden = trimmedHint.isEmpty
         hintLabel.isHidden = trimmedHint.isEmpty
+        confirmButton.isHidden = !showsConfirm
     }
+}
+
+/// 提示条里的胶囊按钮：窗口不激活 LockCurtain，所以第一下点击就要生效
+@MainActor
+private final class BannerButton: NSButton {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        isBordered = false
+        wantsLayer = true
+        layer?.cornerRadius = 12
+        layer?.backgroundColor = NSColor.white.withAlphaComponent(0.18).cgColor
+        font = .systemFont(ofSize: 12, weight: .semibold)
+        contentTintColor = .white
+        setContentHuggingPriority(.required, for: .horizontal)
+        setAccessibilityLabel("这是我：验证身份后撤下遮挡")
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override var title: String {
+        didSet {
+            attributedTitle = NSAttributedString(string: title, attributes: [
+                .foregroundColor: NSColor.white, .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
+            ])
+        }
+    }
+
+    override var intrinsicContentSize: NSSize {
+        let base = super.intrinsicContentSize
+        return NSSize(width: base.width + 22, height: 24)
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
 // ============================================================================
 // MARK: - 每屏常驻防偷窥窗口池（空闲隐藏零开销，触发零新建抖动）
 // ============================================================================
 
+/// 防偷窥遮挡窗口：nonactivatingPanel，点「这是我」不会把 LockCurtain 切到前台、抢走主人正在用的 app
+@MainActor
+final class PeekingPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
 @MainActor
 final class PeekingWindowPool {
     private struct Entry {
-        let window: OverlayWindow
+        let window: PeekingPanel
         let view: LiveBlurCurtainView
     }
+
+    /// 按住这组修饰键临时看清（只这两个，多按别的不算）
+    static let clearModifiers: NSEvent.ModifierFlags = [.control, .option]
+    /// 遮挡期间轮询修饰键与鼠标位置的间隔：修饰键单独按下不产生全局事件，不申请输入监控权限只能轮询
+    private static let inputPollInterval: TimeInterval = 1.0 / 30
+    /// 按住 / 松开临时看清键
+    var onClearKeyChange: ((Bool) -> Void)?
+    /// 点了「这是我」
+    var onConfirmOwner: (() -> Void)?
+    private var inputPoll: Timer?
+    private var clearKeyHeld = false
 
     private var entries: [CGDirectDisplayID: Entry] = [:]
     private let stealthEnabled: Bool
@@ -483,12 +646,15 @@ final class PeekingWindowPool {
 
             let windows = entries.values.map(\.window)
             isVisible = true
+            startInputPoll()
             for entry in entries.values {
                 entry.view.updateBanner(
                     statusText: presentation.statusText,
                     hintText: presentation.hintText,
-                    temporarilyCleared: presentation.isTemporarilyCleared
+                    temporarilyCleared: presentation.isTemporarilyCleared,
+                    offersConfirm: presentation.offersOwnerConfirm
                 )
+                entry.view.setGlowDirection(presentation.direction, reduceMotion: reduceMotion)
                 if !wasVisible {
                     entry.window.orderFrontRegardless()
                 }
@@ -502,10 +668,12 @@ final class PeekingWindowPool {
             let easing: CAMediaTimingFunctionName = isClearToggle ? .easeInEaseOut : .easeOut
 
             let bannerAlpha: CGFloat = presentation.isTemporarilyCleared ? 0.58 : 1.0
+            let tint = Self.tintOpacity(for: presentation, policy: policy)
             for entry in entries.values {
                 entry.view.animate(
                     toRadius: presentation.blurRadius,
                     referenceMaxRadius: policy.targetBlurRadius,
+                    tintOpacity: tint,
                     bannerAlpha: bannerAlpha,
                     duration: duration,
                     easing: easing,
@@ -524,6 +692,7 @@ final class PeekingWindowPool {
         transitionGeneration &+= 1
         let myGen = transitionGeneration
         isVisible = false
+        stopInputPoll()
         let targets = Array(entries.values)
         guard !targets.isEmpty else {
             onHidden?()
@@ -535,6 +704,7 @@ final class PeekingWindowPool {
             entry.view.animate(
                 toRadius: 0,
                 referenceMaxRadius: policy.targetBlurRadius,
+                tintOpacity: 0,
                 bannerAlpha: 0,
                 duration: policy.fadeOutDuration,
                 easing: .easeInEaseOut,
@@ -555,6 +725,7 @@ final class PeekingWindowPool {
     func hideImmediately() {
         transitionGeneration &+= 1
         isVisible = false
+        stopInputPoll()
         lastPresentation = .hidden
         for entry in entries.values {
             entry.view.resetToIdle()
@@ -577,7 +748,7 @@ final class PeekingWindowPool {
             }
         }
 
-        var createdWindows: [OverlayWindow] = []
+        var createdWindows: [PeekingPanel] = []
         for screen in screens {
             let id = screen.displayID
             let topInset = screen.safeAreaInsets.top
@@ -594,12 +765,15 @@ final class PeekingWindowPool {
                     entry.view.updateBanner(
                         statusText: lastPresentation.statusText,
                         hintText: lastPresentation.hintText,
-                        temporarilyCleared: lastPresentation.isTemporarilyCleared
+                        temporarilyCleared: lastPresentation.isTemporarilyCleared,
+                        offersConfirm: lastPresentation.offersOwnerConfirm
                     )
+                    entry.view.setGlowDirection(lastPresentation.direction, reduceMotion: true)
                     entry.window.orderFrontRegardless()
                     entry.view.animate(
                         toRadius: lastPresentation.blurRadius,
                         referenceMaxRadius: lastPolicy.targetBlurRadius,
+                        tintOpacity: Self.tintOpacity(for: lastPresentation, policy: lastPolicy),
                         bannerAlpha: lastPresentation.isTemporarilyCleared ? 0.58 : 1.0,
                         duration: 0,
                         easing: .easeOut,
@@ -614,8 +788,56 @@ final class PeekingWindowPool {
         }
     }
 
+    /// 压暗层不透明度：模糊方式只轻压一点防白页刺眼，调暗方式压到 policy.dimOpacity，只提醒不压
+    private static func tintOpacity(for presentation: AntiPeepPresentation, policy: AntiPeepPolicy) -> Float {
+        guard presentation.isBlurred else { return 0 }
+        switch presentation.style {
+        case .blur:   return LiveBlurCurtainView.blurTintOpacity
+        case .dim:    return policy.dimOpacity
+        case .notify: return 0
+        }
+    }
+
+    // MARK: - 临时看清键与「这是我」按钮
+
+    private func startInputPoll() {
+        guard inputPoll == nil else { return }
+        let timer = Timer(timeInterval: Self.inputPollInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.pollInput() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        inputPoll = timer
+    }
+
+    private func stopInputPoll() {
+        inputPoll?.invalidate()
+        inputPoll = nil
+        for entry in entries.values { entry.window.ignoresMouseEvents = true }
+        if clearKeyHeld {
+            clearKeyHeld = false
+            onClearKeyChange?(false)
+        }
+    }
+
+    private func pollInput() {
+        let flags = NSEvent.modifierFlags.intersection([.command, .control, .option, .shift])
+        let held = flags == Self.clearModifiers
+        if held != clearKeyHeld {
+            clearKeyHeld = held
+            onClearKeyChange?(held)
+        }
+        // 鼠标在「这是我」上才接点击，别处一律穿透给下面的 app
+        let mouse = NSEvent.mouseLocation
+        for entry in entries.values {
+            let over = entry.view.confirmButtonScreenFrame?.contains(mouse) ?? false
+            if entry.window.ignoresMouseEvents == over { entry.window.ignoresMouseEvents = !over }
+        }
+    }
+
     private func makePooledEntry(for screen: NSScreen, topInset: CGFloat) -> Entry {
-        let w = OverlayWindow(contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        let w = PeekingPanel(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel],
+                             backing: .buffered, defer: false)
+        w.hidesOnDeactivate = false
         w.animationBehavior = .none
         w.isOpaque = false
         w.backgroundColor = .clear
@@ -628,11 +850,12 @@ final class PeekingWindowPool {
         w.isReleasedWhenClosed = false
 
         let view = LiveBlurCurtainView(frame: NSRect(origin: .zero, size: screen.frame.size), topSafeInset: topInset)
+        view.onConfirmOwner = { [weak self] in self?.onConfirmOwner?() }
         w.contentView = view
         return Entry(window: w, view: view)
     }
 
-    private func adoptSpaceIfNeeded(_ windows: [OverlayWindow]) {
+    private func adoptSpaceIfNeeded(_ windows: [PeekingPanel]) {
         guard let space, !windows.isEmpty else { return }
         if !space.adopt(windows) {
             NSLog("PeekingWindowPool: SkyLightSpace 不可用，保持普通空间 CGShieldingWindowLevel")

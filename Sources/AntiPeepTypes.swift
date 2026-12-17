@@ -86,6 +86,24 @@ public enum PeepDirection: String, Equatable, Hashable, Sendable, Codable {
     }
 }
 
+/// 发现旁人时屏幕怎么反应（设置里可选）
+public enum AntiPeepResponseStyle: String, CaseIterable, Equatable, Sendable {
+    /// 整屏重度模糊：最安全，默认
+    case blur
+    /// 整屏压暗：像 Windows 旁观者检测，自己凑近仍能看清，旁人难以辨认
+    case dim
+    /// 只在顶部提示并在旁人方向的屏幕边缘亮光，不挡内容
+    case notify
+
+    public var localizedLabel: String {
+        switch self {
+        case .blur:   return "模糊屏幕"
+        case .dim:    return "调暗屏幕"
+        case .notify: return "只提醒"
+        }
+    }
+}
+
 /// 视觉检测引擎向上层输出的标准化状态
 public enum VisionGuardState: Equatable, Sendable {
     /// 未运行或尚未完成初始化
@@ -167,8 +185,16 @@ public struct AntiPeepPolicy: Equatable, Sendable {
     public var fadeOutDuration: TimeInterval = 0.30
     /// 按住快捷键临时清晰窥屏时的过渡时长
     public var clearPeekFadeDuration: TimeInterval = 0.12
-    /// 顶部提示条右侧的轻量操作提示文案
-    public var defaultHintText: String = "按住清晰键可临时查看 · 菜单可暂停 15 分钟"
+    /// 顶部提示条右侧的轻量操作提示文案（按键与 PeekingWindowPool.clearModifiers 一致）
+    public var defaultHintText: String = "按住 ⌃⌥ 临时查看"
+    /// 发现旁人时的反应方式
+    public var responseStyle: AntiPeepResponseStyle = .blur
+    /// 调暗方式的黑色遮罩不透明度
+    public var dimOpacity: Float = 0.85
+    /// 主人离开镜头多久后进入离开模式；nil 表示不自动进入
+    public var awayWhenOwnerLeftAfter: TimeInterval? = nil
+    /// 「这是我」验证通过后，忽略引擎在途旧状态的时长（秒）
+    public var ownerConfirmGrace: TimeInterval = 1.0
 
     public init() {}
 
@@ -198,6 +224,12 @@ public struct AntiPeepPresentation: Equatable, Sendable {
     public let statusText: String
     /// 轻量提示条快捷键/操作提示文案
     public let hintText: String
+    /// 反应方式：决定遮挡层画模糊、压暗还是只提醒
+    public let style: AntiPeepResponseStyle
+    /// 旁人方向：遮挡层在对应屏幕边缘亮光；nil 表示不知道方向
+    public let direction: PeepDirection?
+    /// 是否给出「这是我」按钮（手动联调触发的遮挡没有可纠正的人脸，不给）
+    public let offersOwnerConfirm: Bool
 
     public init(
         isActive: Bool,
@@ -205,7 +237,10 @@ public struct AntiPeepPresentation: Equatable, Sendable {
         isTemporarilyCleared: Bool,
         blurRadius: Double,
         statusText: String,
-        hintText: String
+        hintText: String,
+        style: AntiPeepResponseStyle = .blur,
+        direction: PeepDirection? = nil,
+        offersOwnerConfirm: Bool = false
     ) {
         self.isActive = isActive
         self.isBlurred = isBlurred
@@ -213,6 +248,9 @@ public struct AntiPeepPresentation: Equatable, Sendable {
         self.blurRadius = blurRadius
         self.statusText = statusText
         self.hintText = hintText
+        self.style = style
+        self.direction = direction
+        self.offersOwnerConfirm = offersOwnerConfirm
     }
 
     public static let hidden = AntiPeepPresentation(

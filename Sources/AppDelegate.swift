@@ -146,6 +146,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // VisionGuardEngine 内置 1.8s 慢放滞回，协调器保留 0.2s 短防抖即可实现 ~2.0s 顺滑退出
             antiPeep.policy.exitDebounce = 0.2
             antiPeep.overlaySink = overlay
+            applyAntiPeepPrefs()
+            overlay.onPeekClearKeyChange = { [antiPeep] held in antiPeep.setTemporaryClear(held) }
+            overlay.onOwnerConfirmed = { [weak self] in self?.confirmOwnerAfterAuth() }
+            // 主人离开镜头满设定时长：进入离开模式（已经盖着离开 / 锁屏幕布时不重复）
+            antiPeep.onOwnerLeft = { [weak self] in
+                guard let self, self.overlay.mode == nil || self.overlay.mode == .peeking else { return }
+                NSLog("anti-peep: 主人离开镜头，进入离开模式")
+                self.overlay.enterAway()
+            }
             antiPeep.onPhaseChange = { [weak self] _ in
                 self?.updateStatusIcon()
                 self?.debugMonitor.refreshIfOpen()
@@ -192,6 +201,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // 换了背景就在后台先画好，下次盖幕布第 0 帧就有图
                 UserDefaults.standard.observe(\.curtainBackground) { _, _ in
                     DispatchQueue.main.async { Self.prewarmCurtainBackground() }
+                },
+                UserDefaults.standard.observe(\.antiPeepResponse) { [weak self] _, _ in
+                    DispatchQueue.main.async { self?.applyAntiPeepPrefs() }
+                },
+                UserDefaults.standard.observe(\.awayWhenOwnerLeft) { [weak self] _, _ in
+                    DispatchQueue.main.async { self?.applyAntiPeepPrefs() }
                 },
             ]
             NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
@@ -268,6 +283,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         case "peek-on":
             antiPeep.setManualPeek(true)
+            return await statusWithAntiPeep()
+        case "peek-sim-left", "peek-sim-right", "peek-sim-behind", "peek-sim-off":
+            // 仅调试版：假装视觉引擎看到某个方向有人偷看（摄像头关着时用），看提示条、亮光和「这是我」
+            guard AppPaths.isDebugBuild else { return ["ok": false, "error": "仅调试版可用"] }
+            let dir = PeepDirection(rawValue: String(cmd.dropFirst("peek-sim-".count)))
+            antiPeep.handleVisionState(dir.map { .peepingConfirmed(strangerCount: 1, direction: $0) } ?? .ownerClear)
             return await statusWithAntiPeep()
         case "peek-off":
             antiPeep.setManualPeek(false)
@@ -841,6 +862,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func openEnrollWindow(role: FaceTemplateRole) {
         faceEnrollWindow.show(role: role, label: role.defaultLabel)
+    }
+
+    /// 设置里的反应方式与离开检测写进协调器策略
+    private func applyAntiPeepPrefs() {
+        antiPeep.policy.responseStyle = Prefs.antiPeepResponse
+        antiPeep.policy.awayWhenOwnerLeftAfter = Prefs.awayWhenOwnerLeft
+    }
+
+    /// 提示条上点了「这是我」且验证通过：先撤遮挡，再让引擎把画面里的人脸改认成主人
+    private func confirmOwnerAfterAuth() {
+        antiPeep.confirmOwner()
+        Task { @MainActor in
+            let result = await visionGuard.confirmCurrentFacesAsOwner()
+            NSLog("anti-peep: 「这是我」改认 %d 张脸，学习=%d", result.confirmed, result.learned ? 1 : 0)
+            AntiPeepHUD.shared.show(
+                .success, title: "已确认是你",
+                detail: result.learned ? "已记住这次的样子，下次更快认出你" : "离开画面前不再遮挡",
+                symbolName: "person.crop.circle.badge.checkmark")
+        }
     }
 
     @objc private func resetLearnedFaces() {

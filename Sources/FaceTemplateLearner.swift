@@ -37,6 +37,18 @@ public struct FaceLearningPolicy: Sendable, Equatable {
     public var minAnchorSimilarityAfterUpdate: Float = 0.50
 
     public init() {}
+
+    /// 主人验证身份后点「这是我」时用的门槛：那一帧本来就没认出来，分数门槛降到明显高于陌生人
+    /// （实测陌生人对录入模板最高约 0.09），画质门槛也降一些；不受学习间隔限制
+    public func relaxedForUserConfirmation() -> FaceLearningPolicy {
+        var p = self
+        p.minOverallScore = 0.35
+        p.minAnchorScore = 0.35
+        p.minAnchorSimilarityAfterUpdate = 0.35
+        p.minQuality = 0.35
+        p.minInterval = 0
+        return p
+    }
 }
 
 /// 一次比对成功时的样本

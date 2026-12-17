@@ -171,6 +171,7 @@ private struct StatusPanelView: View {
 
 private struct AntiPeepCard: View {
     let snapshot: AntiPeepPanelSnapshot
+    @AppStorage(PrefKey.antiPeepResponse) private var response = AntiPeepResponseStyle.blur
     let onToggleGuard: (Bool) -> Void
     let onEnrollPrimary: () -> Void
     let onEnrollAlternate: () -> Void
@@ -321,6 +322,18 @@ private struct AntiPeepCard: View {
             }
             .padding(9)
             .background(Color(nsColor: .controlBackgroundColor).opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
+
+            HStack(spacing: 8) {
+                Text("发现旁人时")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                Picker("发现旁人时", selection: $response) {
+                    ForEach(AntiPeepResponseStyle.allCases, id: \.self) { Text($0.localizedLabel).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .controlSize(.small)
+            }
 
             // 快捷操作按钮行
             HStack(spacing: 6) {

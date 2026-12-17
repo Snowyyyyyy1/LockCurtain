@@ -1,4 +1,4 @@
-// AntiPeepCoordinator.swift —— 防偷窥状态协调器（防抖、15 分钟临时暂停、按住临时清晰窥屏、手动联调）
+// AntiPeepCoordinator.swift —— 防偷窥状态协调器（防抖、15 分钟临时暂停、按住 ⌃⌥ 临时看清、「这是我」、离开检测、手动联调）
 //
 // [INPUT]: 依赖 AntiPeepTypes.swift 中的 VisionGuardState / AntiPeepPolicy / AntiPeepOverlaySink
 // [OUTPUT]: 导出 AntiPeepScheduler、MainQueueAntiPeepScheduler、AntiPeepCoordinator
@@ -38,13 +38,15 @@ final class AntiPeepCoordinator {
     private enum ThreatSignal: Equatable {
         case clear
         case suspected(statusText: String)
-        case confirmed(statusText: String)
+        case confirmed(statusText: String, direction: PeepDirection?)
     }
 
     var policy: AntiPeepPolicy
     weak var overlaySink: AntiPeepOverlaySink?
     var onPhaseChange: ((AntiPeepGuardPhase) -> Void)?
     var onPresentationChange: ((AntiPeepPresentation) -> Void)?
+    /// 主人离开镜头满 policy.awayWhenOwnerLeftAfter 秒时调用一次；主人再出现后重新计
+    var onOwnerLeft: (() -> Void)?
 
     private let now: () -> Date
     private let scheduler: AntiPeepScheduler
@@ -57,6 +59,12 @@ final class AntiPeepCoordinator {
     private(set) var temporaryClearHeld = false
     private(set) var pausedUntil: Date?
     private(set) var activeStatusText = ""
+    /// 遮挡期间最近一次已知的旁人方向（遮挡层据此亮对应屏幕边缘）
+    private(set) var activeDirection: PeepDirection?
+    /// 「这是我」验证通过的时刻：宽限期内忽略引擎在途的旧威胁状态
+    private var ownerConfirmedAt: Date?
+    /// 本次离开是否已经触发过 onOwnerLeft
+    private var ownerLeftFired = false
 
     private var cancelEnterTimer: (() -> Void)?
     private var cancelExitTimer: (() -> Void)?
@@ -189,7 +197,8 @@ final class AntiPeepCoordinator {
             cancelExitTimer = nil
             if isEnabled && !isPaused {
                 switch classify(lastVisionState) {
-                case .confirmed(let text):
+                case .confirmed(let text, let direction):
+                    activeDirection = direction
                     engageShield(statusText: text)
                 case .suspected, .clear:
                     disengageShield()
@@ -206,16 +215,30 @@ final class AntiPeepCoordinator {
     /// 仅在处于遮挡态时生效，按住期间模糊半径平滑降至 0，松开后若威胁仍在则立即恢复模糊
     func setTemporaryClear(_ holding: Bool) {
         // 不在遮挡态时忽略：否则标记会残留，下次检测到旁人时直接以 0 模糊半径「遮挡」
-        let effective = holding && isShielding
+        // 只提醒方式本来就没挡内容
+        let effective = holding && isShielding && policy.responseStyle != .notify
         guard temporaryClearHeld != effective else { return }
         temporaryClearHeld = effective
         refreshPhaseAndPresentation()
+    }
+
+    // MARK: - 「这是我」
+
+    /// 主人点「这是我」并验证通过后调用：立即撤下遮挡（含手动联调触发的），
+    /// 宽限期内忽略引擎在途的旧威胁状态；引擎那边由调用方把当前人脸改认成主人
+    func confirmOwner() {
+        cancelAllDebounceTimers()
+        manualOverride = false
+        ownerConfirmedAt = now()
+        disengageShield()
     }
 
     /// 强制重置全部状态（例如系统锁屏或应用退出前）
     func reset() {
         cancelAllDebounceTimers()
         manualOverride = false
+        ownerConfirmedAt = nil
+        ownerLeftFired = false
         temporaryClearHeld = false
         lastVisionState = .idle
         disengageShield()
@@ -226,7 +249,23 @@ final class AntiPeepCoordinator {
 
     func handleVisionState(_ state: VisionGuardState) {
         lastVisionState = state
+        trackOwnerLeft(state)
         evaluateCurrentVisionState()
+    }
+
+    /// 离开检测：主人离开满设定时长触发一次；主人重新出现（ownerClear）才重新计
+    private func trackOwnerLeft(_ state: VisionGuardState) {
+        switch state {
+        case .ownerClear:
+            ownerLeftFired = false
+        case .ownerAbsent(let duration):
+            guard !ownerLeftFired, isEnabled, !isPaused,
+                  let threshold = policy.awayWhenOwnerLeftAfter, duration >= threshold else { return }
+            ownerLeftFired = true
+            onOwnerLeft?()
+        case .idle, .peepingSuspected, .peepingConfirmed:
+            break
+        }
     }
 
     private func evaluateCurrentVisionState() {
@@ -249,10 +288,22 @@ final class AntiPeepCoordinator {
             return
         }
 
-        switch classify(lastVisionState) {
-        case .confirmed(let text):
+        let signal = classify(lastVisionState)
+        if let confirmedAt = ownerConfirmedAt {
+            if signal == .clear || now().timeIntervalSince(confirmedAt) >= policy.ownerConfirmGrace {
+                ownerConfirmedAt = nil
+            } else {
+                // 「这是我」之前排队的旧帧，不据此重新遮挡
+                refreshPhaseAndPresentation()
+                return
+            }
+        }
+
+        switch signal {
+        case .confirmed(let text, let direction):
             cancelExitTimer?()
             cancelExitTimer = nil
+            activeDirection = direction
             if isShielding {
                 activeStatusText = text
                 refreshPhaseAndPresentation()
@@ -302,7 +353,8 @@ final class AntiPeepCoordinator {
             self.cancelEnterTimer = nil
             guard self.isEnabled, !self.isPaused, !self.manualOverride, !self.isShielding else { return }
             switch self.classify(self.lastVisionState) {
-            case .confirmed(let text):
+            case .confirmed(let text, let direction):
+                self.activeDirection = direction
                 self.engageShield(statusText: text)
             case .suspected(let text):
                 self.engageShield(statusText: text.isEmpty ? fallbackText : text)
@@ -342,6 +394,7 @@ final class AntiPeepCoordinator {
         isShielding = false
         temporaryClearHeld = false
         activeStatusText = ""
+        activeDirection = nil
         refreshPhaseAndPresentation()
     }
 
@@ -364,14 +417,19 @@ final class AntiPeepCoordinator {
         }
 
         if isShielding {
-            let blurred = !temporaryClearHeld
+            // 只提醒方式不挡内容，也就没有「临时看清」可言
+            let style = policy.responseStyle
+            let blurred = !temporaryClearHeld && style != .notify
             presentation = AntiPeepPresentation(
                 isActive: true,
                 isBlurred: blurred,
                 isTemporarilyCleared: temporaryClearHeld,
-                blurRadius: blurred ? policy.targetBlurRadius : 0,
+                blurRadius: blurred && style == .blur ? policy.targetBlurRadius : 0,
                 statusText: activeStatusText.isEmpty ? "检测到旁人注视" : activeStatusText,
-                hintText: policy.defaultHintText
+                hintText: style == .notify ? "" : policy.defaultHintText,
+                style: style,
+                direction: activeDirection,
+                offersOwnerConfirm: !manualOverride
             )
         } else {
             presentation = .hidden
@@ -385,10 +443,10 @@ final class AntiPeepCoordinator {
         case .peepingSuspected(let count):
             return .suspected(statusText: Self.formatPeepStatus(count: count, direction: nil))
         case .peepingConfirmed(let count, let direction):
-            return .confirmed(statusText: Self.formatPeepStatus(count: count, direction: direction))
+            return .confirmed(statusText: Self.formatPeepStatus(count: count, direction: direction), direction: direction)
         case .ownerAbsent(let duration):
             if let threshold = policy.blurOnOwnerAbsentAfter, duration >= threshold {
-                return .confirmed(statusText: "主人已离开座位")
+                return .confirmed(statusText: "主人已离开座位", direction: nil)
             }
             return .clear
         }

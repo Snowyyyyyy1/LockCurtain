@@ -30,6 +30,10 @@ enum PrefKey {
     static let awayHotKeyModifiers = "awayHotKeyModifiers"
     /// 让手机走网络连这台电脑（PhonePairing 的 TCP 监听）。默认关
     static let phoneOverNetwork = PhonePairing.networkDefaultsKey
+    /// 视觉防偷窥发现旁人时怎么反应（AntiPeepResponseStyle 的 rawValue），默认模糊
+    static let antiPeepResponse = "antiPeepResponse"
+    /// 视觉防偷窥开着时，主人离开镜头多少秒后自动进入离开模式；0 或没有 = 不自动进入
+    static let awayWhenOwnerLeft = "awayWhenOwnerLeft"
 }
 
 enum Prefs {
@@ -70,6 +74,16 @@ enum Prefs {
         }
     }
     /// 手机能不能走网络连这台电脑（默认关，用户在「设置 › 手机」里打开）。起 / 停监听走 PhonePairing.setNetworkEnabled
+    static var antiPeepResponse: AntiPeepResponseStyle {
+        UserDefaults.standard.antiPeepResponse.flatMap(AntiPeepResponseStyle.init(rawValue:)) ?? .blur
+    }
+    /// nil = 不自动进入离开模式
+    static var awayWhenOwnerLeft: TimeInterval? {
+        let s = UserDefaults.standard.awayWhenOwnerLeft
+        return s > 0 ? TimeInterval(s) : nil
+    }
+    /// 设置里「主人离开后自动进入离开模式」可选的秒数；第一个是打开开关时的默认值
+    static let awayWhenOwnerLeftChoices = [30, 15, 60, 120]
     static var phoneOverNetwork: Bool { UserDefaults.standard.bool(forKey: PrefKey.phoneOverNetwork) }
     static let defaultCurtainTitle = "LockCurtain 正在使用这台电脑"
     /// 老版本的英文默认值：存着的还是它，就当没改过（跟着新的默认走）
@@ -111,4 +125,6 @@ extension UserDefaults {
     @objc dynamic var showDockIcon: Bool { bool(forKey: PrefKey.showDockIcon) }
     @objc dynamic var showMenuBarIcon: Bool { object(forKey: PrefKey.showMenuBarIcon) as? Bool ?? true }
     @objc dynamic var curtainBackground: String? { string(forKey: PrefKey.curtainBackground) }
+    @objc dynamic var antiPeepResponse: String? { string(forKey: PrefKey.antiPeepResponse) }
+    @objc dynamic var awayWhenOwnerLeft: Int { integer(forKey: PrefKey.awayWhenOwnerLeft) }
 }

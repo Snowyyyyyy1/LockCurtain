@@ -541,9 +541,28 @@ private struct AwayPane: View {
     @AppStorage(PrefKey.awayKeepDisplayOn) private var keepDisplayOn = true
     @AppStorage(PrefKey.awayDimBrightness) private var dimBrightness = false
     @AppStorage(PrefKey.awayUnlock) private var unlock = AwayUnlock.lockScreen
+    /// 0 = 关
+    @AppStorage(PrefKey.awayWhenOwnerLeft) private var ownerLeftSeconds = 0
 
     var body: some View {
         Form {
+            Section {
+                Toggle("看不到你时自动盖上幕布", isOn: Binding(
+                    get: { ownerLeftSeconds > 0 },
+                    set: { ownerLeftSeconds = $0 ? Prefs.awayWhenOwnerLeftChoices[0] : 0 }))
+                if ownerLeftSeconds > 0 {
+                    Picker("离开多久后", selection: $ownerLeftSeconds) {
+                        ForEach(Prefs.awayWhenOwnerLeftChoices.sorted(), id: \.self) { s in
+                            Text(s < 60 ? "\(s) 秒" : "\(s / 60) 分钟").tag(s)
+                        }
+                    }
+                }
+            } header: {
+                Text("自动进入")
+            } footer: {
+                Text("需要开着视觉防偷窥：摄像头连续这么久没看到你，就进入离开模式。你回来、被认出之后才会重新计时。低头看手机、脸转开太久也会被当成离开。")
+                    .foregroundStyle(.secondary)
+            }
             Section {
                 Toggle("屏幕常亮", isOn: $keepDisplayOn)
                 Toggle("亮度调到最低", isOn: $dimBrightness)

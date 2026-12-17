@@ -300,6 +300,29 @@ do {
         check(replacing == full[2].id, "学习模板已满时替换最久没更新的")
     } else { check(false, "学习模板已满时替换最久没更新的") }
 
+    // 「这是我」纠正：门槛放宽到 0.35，仍拒绝明显不像的人，且不受两分钟间隔限制
+    let relaxed = FaceLearningPolicy().relaxedForUserConfirmation()
+    func decideConfirmed(_ s: FaceLearningSample) -> FaceLearningDecision {
+        FaceTemplateLearner.decide(sample: s, anchors: [anchor], learned: [], lastLearnedAt: now.addingTimeInterval(-5),
+                                   now: now, policy: relaxed)
+    }
+    let weak = unit([0.40, 0.92, 0, 0])   // 锚点分 0.40：平时没认出，验证后可以学
+    check(!isSkip(decideConfirmed(sample(weak, q: 0.38))), "「这是我」验证后：锚点分 0.40、画质 0.38 的样本可以学")
+    check(isSkip(decideConfirmed(sample(unit([0.2, 0.98, 0, 0])))), "「这是我」验证后：锚点分 0.20 的脸（多半是别人）仍不学")
+    check(isSkip(decideConfirmed(sample(weak, faces: 2))), "「这是我」验证后：画面里不止一张脸仍不学")
+
+    // 追踪器：改认后整条轨迹算主人、不再比对
+    let ct = FaceIoUTracker()
+    _ = ct.update(boxes: [CGRect(x: 0.4, y: 0.4, width: 0.2, height: 0.2)], at: 0)
+    let cid = ct.tracks[0].id
+    ct.recordVerification(trackID: cid, isOwner: false, score: 0.3, embedding: [1, 0, 0, 0],
+                          staticEmbeddingSimilarityThreshold: 0.9, at: 0)
+    let changed = ct.confirmNonOwnersAsOwner()
+    check(changed.count == 1 && ct.track(id: cid)?.isOwner == true && ct.track(id: cid)?.confirmedByUser == true,
+          "「这是我」把没认出的轨迹改认成主人")
+    check(ct.track(id: cid)?.needsEmbedding(at: 100, ownerReverifyInterval: 4) == false, "改认后的轨迹不再复核")
+    check(ct.confirmNonOwnersAsOwner().isEmpty, "已是主人的轨迹不重复改认")
+
     // 存储：学习、重置、重录正面
     let url = FileManager.default.temporaryDirectory.appendingPathComponent("lc-learn-\(UUID().uuidString).json")
     defer { try? FileManager.default.removeItem(at: url) }

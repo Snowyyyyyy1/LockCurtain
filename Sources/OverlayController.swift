@@ -95,8 +95,18 @@ final class OverlayController: AntiPeepOverlaySink {
     private var lockUIShown = false
     /// 离开模式这次用哪种方式撤，show 时读设置
     private var awayUnlock = AwayUnlock.lockScreen
-    /// 解锁面板（离开模式「回来时：验证」），盖在同一私有空间里；nil = 没开着
+    /// 解锁面板（离开模式「回来时：验证」，以及防偷窥提示条上的「这是我」），盖在同一私有空间里；nil = 没开着
     private var unlockPanel: UnlockPanel?
+    /// 面板这次验证通过后做什么
+    private enum UnlockPurpose { case away, confirmOwner }
+    private var unlockPurpose = UnlockPurpose.away
+    /// 「这是我」验证通过：由 AppDelegate 把画面里的人脸改认成主人并撤下遮挡
+    var onOwnerConfirmed: (() -> Void)?
+    /// 遮挡期间按住 / 松开 ⌃⌥
+    var onPeekClearKeyChange: ((Bool) -> Void)? {
+        get { peekingPool.onClearKeyChange }
+        set { peekingPool.onClearKeyChange = newValue }
+    }
     /// 面板的触控 ID 用的 context；没开触控 ID、面板收起或触控 ID 失效后置 nil
     private var unlockAuth: LAContext?
     private var unlockFailures = 0
@@ -120,6 +130,7 @@ final class OverlayController: AntiPeepOverlaySink {
 
     /// 启动时预热防偷窥每屏常驻窗口池（保持隐藏，零 GPU 采样开销），触发时无新建窗口抖动
     func preparePeekingPool() {
+        peekingPool.onConfirmOwner = { [weak self] in self?.showUnlock(for: .confirmOwner) }
         peekingPool.prepare(screens: NSScreen.screens)
         peekingScreenCoalescer.seed(Self.currentLayout())
         NSLog("peeking pool prewarmed: %d windows (engine=%@)", peekingPool.windowCount, peekingPool.engineName)
@@ -245,6 +256,7 @@ final class OverlayController: AntiPeepOverlaySink {
         // 高优先级不透明遮罩（.away / .lock / .preview）接管时，立即收起防偷窥实时模糊层
         if mode != .peeking {
             let wasPeeking = self.mode == .peeking || peekingPool.isVisible
+            if unlockPurpose == .confirmOwner { dismissUnlock("更高优先级的遮罩接管") }
             peekingPool.hideImmediately()
             if wasPeeking {
                 self.mode = nil
@@ -300,6 +312,7 @@ final class OverlayController: AntiPeepOverlaySink {
             }
         } else {
             guard mode == .peeking || peekingPool.isVisible else { return }
+            if unlockPurpose == .confirmOwner { dismissUnlock("遮挡已撤下") }
             if mode == .peeking { mode = nil }
             peekingPool.apply(presentation: presentation, policy: policy, screens: NSScreen.screens) { [weak self] in
                 guard let self, self.mode == nil else { return }
@@ -427,7 +440,7 @@ final class OverlayController: AntiPeepOverlaySink {
     // MARK: - 退出路径
     private func handlePhysicalInput() {
         guard let mode, mode.usesInputFilter, Date() >= armedAt else { return }
-        if mode == .away, awayUnlock == .systemAuth { showUnlock(); return }
+        if mode == .away, awayUnlock == .systemAuth { showUnlock(for: .away); return }
         NSLog("真人输入 -> 撤遮罩 (%@)", "\(mode)")
         Task { await safeHide() }
     }
@@ -576,13 +589,15 @@ final class OverlayController: AntiPeepOverlaySink {
 
     /// 真人一碰：在遮罩下方弹出解锁面板，像系统锁屏一样输密码或用触控 ID，不弹任何系统框。
     /// 面板和遮罩在同一个私有空间里；点面板外面、按 Esc、60 秒没操作都只收起面板，遮罩留着
-    private func showUnlock() {
-        if let panel = unlockPanel {
+    private func showUnlock(for purpose: UnlockPurpose) {
+        if let panel = unlockPanel, unlockPurpose == purpose {
             panel.focusPassword()                 // 点到面板外面也能把焦点拿回来
             unlockIdleUntil = Date().addingTimeInterval(Self.unlockIdleSeconds)
             return
         }
         guard !locking else { return }
+        if unlockPanel != nil { dismissUnlock("换成另一种验证") }
+        unlockPurpose = purpose
         // 面板跟着鼠标走：接到哪块屏就在哪块屏上弹
         guard let screen = NSScreen.screens.first(where: { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) })
                 ?? NSScreen.main else { return }
@@ -594,7 +609,8 @@ final class OverlayController: AntiPeepOverlaySink {
         let ctx = LAContext()
         let biometrics = ctx.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
         let panel = UnlockPanel(contentRect: frame, ctx: biometrics ? ctx : nil)
-        panel.level = NSWindow.Level(rawValue: currentLevel + 1)
+        // 防偷窥遮挡窗口在 shielding 层级，离开模式遮罩可能被 guardLevel 抬得更高：取两者之上
+        panel.level = NSWindow.Level(rawValue: max(currentLevel, Int(CGShieldingWindowLevel())) + 1)
         panel.sharingType = stealthEnabled ? .none : .readOnly
         if let space, !space.adopt([panel]) { NSLog("unlock: 面板没进私有空间") }
         panel.onSubmit = { [weak self] password in self?.submitPassword(password) }
@@ -629,7 +645,8 @@ final class OverlayController: AntiPeepOverlaySink {
         unlockAuth = ctx
         // 回调在别的线程，只带标识回主线程比对，LAContext 本身不能跨线程传
         let id = ObjectIdentifier(ctx)
-        ctx.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: "验证后撤下幕布") { [weak self] ok, error in
+        let reason = purpose == .away ? "验证后撤下幕布" : "验证是你本人后撤下遮挡"
+        ctx.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason) { [weak self] ok, error in
             let code = (error as? LAError)?.code
             Task { @MainActor in self?.touchIDFinished(id, ok: ok, code: code) }
         }
@@ -667,7 +684,8 @@ final class OverlayController: AntiPeepOverlaySink {
                 NSLog("unlock: 密码不对（第 %d 次）", self.unlockFailures)    // 只记次数，不记密码
                 if self.unlockFailures >= Self.unlockMaxFailures {
                     self.dismissUnlock("连错 \(Self.unlockMaxFailures) 次")
-                    Task { await self.lockThenHide() }
+                    // 「这是我」只收起面板、遮挡留着；离开模式先锁屏再撤
+                    if self.unlockPurpose == .away { Task { await self.lockThenHide() } }
                 } else {
                     panel?.setBusy(false)
                     panel?.rejected(attemptsLeft: Self.unlockMaxFailures - self.unlockFailures)
@@ -678,8 +696,12 @@ final class OverlayController: AntiPeepOverlaySink {
 
     private func unlockSucceeded(_ how: String) {
         NSLog("unlock: %@ 通过，撤遮罩", how)
+        let purpose = unlockPurpose
         dismissUnlock("验证通过（\(how)）")
-        hide()
+        switch purpose {
+        case .away: hide()
+        case .confirmOwner: onOwnerConfirmed?()
+        }
     }
 
     /// 收起面板，遮罩留着；agent 不受影响

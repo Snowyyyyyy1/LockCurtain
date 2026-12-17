@@ -360,6 +360,16 @@ public final class VisionGuardAdapter: VisionGuardSource {
         return dir
     }
 
+    /// 主人验证身份后点「这是我」：把画面里没认出的人脸改认成主人，返回改认了几张脸、是否学到了这次纠正
+    public func confirmCurrentFacesAsOwner() async -> (confirmed: Int, learned: Bool) {
+        guard let engine else { return (0, false) }
+        let result = await withCheckedContinuation { (cont: CheckedContinuation<(confirmed: Int, learned: Bool), Never>) in
+            engine.confirmCurrentFacesAsOwner { confirmed, learned in cont.resume(returning: (confirmed, learned)) }
+        }
+        onStatusUpdate?()
+        return result
+    }
+
     /// 清空自动学习的模板（学歪了时让用户一键回到只用录入模板）
     @discardableResult
     public func resetLearnedTemplates() -> Result<Void, Error> {

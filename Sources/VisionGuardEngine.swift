@@ -3,7 +3,8 @@
 // [INPUT]: 依赖 AVFoundation、CoreGraphics、CoreImage（仅调试存图）、CoreVideo、FaceAligner、FaceEmbedder、OwnerProfileStore、AntiPeepTypes
 // [OUTPUT]: 导出 VisionGuardConfig、FaceDisposition、TrackedFaceReport、VisionFrameDiagnostics、
 //           FaceIoUTracker、PeepingFilter、VisionGuardStateMachine、AdaptiveFrameThrottler、VisionGuardEngine
-// [POS]: 防偷窥视觉管线核心；整合低功耗采样、IoU 追踪、防误报过滤、快遮慢放滞回状态机及每帧调试诊断输出
+// [POS]: 防偷窥视觉管线核心；整合低功耗采样、IoU 追踪、防误报过滤、快遮慢放滞回状态机及每帧调试诊断输出；
+//        主人验证后点「这是我」时把画面里的人脸改认成主人，并按放宽门槛学习这次纠正
 // [PROTOCOL]: Update this header on change, then check GEMINI.md
 
 import AVFoundation
@@ -234,6 +235,12 @@ public struct FaceTrack: Sendable, Equatable {
     public var pooledCount: Int
     /// 连续比对失败次数；> 0 时下一帧必须复核
     public var consecutiveMisses: Int
+    /// 主人验证身份后点了「这是我」：这条轨迹离开画面前一直算主人，不再比对
+    public var confirmedByUser: Bool
+    /// 最近一次比对时的画质与头姿（「这是我」时据此判断能不能学习）
+    public var lastQuality: Float?
+    public var lastYaw: Double?
+    public var lastPitch: Double?
 
     public init(id: Int, boundingBox: CGRect, timestamp: TimeInterval) {
         self.id = id
@@ -251,10 +258,15 @@ public struct FaceTrack: Sendable, Equatable {
         self.pooledEmbedding = nil
         self.pooledCount = 0
         self.consecutiveMisses = 0
+        self.confirmedByUser = false
+        self.lastQuality = nil
+        self.lastYaw = nil
+        self.lastPitch = nil
     }
 
     /// 判断本帧是否必须调用 CoreML 提取 Embedding
     public func needsEmbedding(at now: TimeInterval, ownerReverifyInterval: TimeInterval) -> Bool {
+        if confirmedByUser { return false }
         guard let isOwner, let lastVerifiedAt, consecutiveMisses == 0 else {
             return true
         }
@@ -403,6 +415,27 @@ public final class FaceIoUTracker {
         tracks[idx].pooledEmbedding = pooled
         tracks[idx].pooledCount += 1
         return (pooled, tracks[idx].pooledCount)
+    }
+
+    /// 记下本次比对时的画质与头姿
+    public func notePose(trackID: Int, quality: Float?, yaw: Double?, pitch: Double?) {
+        guard let idx = tracks.firstIndex(where: { $0.id == trackID }) else { return }
+        tracks[idx].lastQuality = quality
+        tracks[idx].lastYaw = yaw
+        tracks[idx].lastPitch = pitch
+    }
+
+    /// 把当前所有没认成主人的轨迹改认成主人（主人验证后点了「这是我」），返回被改认的轨迹
+    @discardableResult
+    public func confirmNonOwnersAsOwner() -> [FaceTrack] {
+        var changed: [FaceTrack] = []
+        for idx in tracks.indices where tracks[idx].isOwner != true {
+            tracks[idx].isOwner = true
+            tracks[idx].confirmedByUser = true
+            tracks[idx].consecutiveMisses = 0
+            changed.append(tracks[idx])
+        }
+        return changed
     }
 
     /// 记一次比对失败，返回连续失败次数
@@ -942,28 +975,62 @@ public final class VisionGuardEngine: NSObject, AVCaptureVideoDataOutputSampleBu
     /// 认出主人后交给 FaceTemplateLearner 判断要不要学；学习失败不影响识别
     private func learnFromOwnerMatch(embedding: [Float], face: DetectedFace, faceCount: Int) {
         guard let policy = config.learningPolicy else { return }
+        learn(FaceLearningSample(
+            embedding: embedding,
+            quality: face.captureQuality ?? 0,
+            yaw: face.yaw,
+            pitch: face.pitch,
+            faceCount: faceCount,
+            isShielding: currentState.isPeepingSuspected || currentState.isPeepingConfirmed
+        ), policy: policy)
+    }
+
+    @discardableResult
+    private func learn(_ sample: FaceLearningSample, policy: FaceLearningPolicy) -> FaceLearningDecision {
         let model = config.modelIdentifier
         let learned = profileStore.learnedTemplates(matchingModel: model)
         let decision = FaceTemplateLearner.decide(
-            sample: FaceLearningSample(
-                embedding: embedding,
-                quality: face.captureQuality ?? 0,
-                yaw: face.yaw,
-                pitch: face.pitch,
-                faceCount: faceCount,
-                isShielding: currentState.isPeepingSuspected || currentState.isPeepingConfirmed
-            ),
+            sample: sample,
             anchors: profileStore.anchorEmbeddings(matchingModel: model),
             learned: learned,
             lastLearnedAt: learned.map(\.lastUpdatedAt).max(),
             now: Date(),
             policy: policy
         )
-        if case .skip = decision { return }
+        if case .skip = decision { return decision }
         do {
-            try profileStore.applyLearning(decision, modelIdentifier: model ?? "w600k_mbf_v1", quality: face.captureQuality ?? 0)
+            try profileStore.applyLearning(decision, modelIdentifier: model ?? "w600k_mbf_v1", quality: sample.quality)
         } catch {
             NSLog("VisionGuardEngine: learning save failed: %@", error.localizedDescription)
+        }
+        return decision
+    }
+
+    /// 主人验证身份后点「这是我」：当前画面里没认成主人的人脸改认成主人，直到离开画面；
+    /// 状态机立即回到安全态。画面里只有这一张脸时，按放宽的门槛学习这次纠正
+    /// （录入模板相似度仍有下限，误点在朋友脸上也学不进去）。completion 在 processingQueue 上回调是否学到
+    public func confirmCurrentFacesAsOwner(completion: (@Sendable (_ confirmed: Int, _ learned: Bool) -> Void)? = nil) {
+        processingQueue.async { [self] in
+            let changed = tracker.confirmNonOwnersAsOwner()
+            var learned = false
+            if let policy = config.learningPolicy, tracker.tracks.count == 1, let track = changed.first,
+               let vector = track.pooledEmbedding ?? track.lastEmbedding {
+                let decision = learn(FaceLearningSample(
+                    embedding: vector,
+                    quality: track.lastQuality ?? 0,
+                    yaw: track.lastYaw,
+                    pitch: track.lastPitch,
+                    faceCount: 1,
+                    isShielding: false
+                ), policy: policy.relaxedForUserConfirmation())
+                if case .skip = decision {} else { learned = true }
+            }
+            hasPendingVerification = false
+            if let last = lastFrameTimestamp {
+                stateMachine.activate(at: last)
+                setCurrentState(.ownerClear)
+            }
+            completion?(changed.count, learned)
         }
     }
 
@@ -1149,6 +1216,8 @@ public final class VisionGuardEngine: NSObject, AVCaptureVideoDataOutputSampleBu
                         trackID: assignment.trackID, embedding: embedding,
                         weight: quality, newWeight: config.embeddingPoolNewWeight
                     )
+                    tracker.notePose(trackID: assignment.trackID, quality: face.captureQuality,
+                                     yaw: face.yaw, pitch: face.pitch)
                     let pooledMatch = (pooled?.count ?? 0) >= 2
                         ? FaceEmbedder.matchOwner(embedding: pooled!.vector, against: ownerTemplates,
                                                   threshold: config.ownerMatchThreshold)

@@ -273,6 +273,82 @@ await MainActor.run {
         sched.advance(by: 2.0)
         check(coord.presentation.isBlurred, "detachSource 后不再响应旧源推送")
     }
+
+    print("== 7. 「这是我」：立即撤下，宽限期内不被在途旧帧重新遮挡 ==")
+    do {
+        let sched = FakeScheduler()
+        let coord = AntiPeepCoordinator(policy: .default, now: { sched.now }, scheduler: sched)
+        coord.handleVisionState(.peepingConfirmed(strangerCount: 1, direction: .left))
+        check(coord.presentation.isActive && coord.presentation.direction == .left, "确认偷看时带上方向")
+        check(coord.presentation.offersOwnerConfirm, "视觉触发的遮挡给出「这是我」")
+        coord.confirmOwner()
+        check(!coord.presentation.isActive, "验证通过后立即撤下")
+        coord.handleVisionState(.peepingConfirmed(strangerCount: 1, direction: .left))
+        check(!coord.presentation.isActive, "宽限期内的旧威胁帧不重新遮挡")
+        coord.handleVisionState(.ownerClear)
+        sched.advance(by: 0.5)
+        coord.handleVisionState(.peepingConfirmed(strangerCount: 1, direction: .right))
+        check(coord.presentation.isActive, "收到安全帧后宽限结束，新的旁人照常遮挡")
+
+        let sched2 = FakeScheduler()
+        let coord2 = AntiPeepCoordinator(policy: .default, now: { sched2.now }, scheduler: sched2)
+        coord2.confirmOwner()
+        coord2.handleVisionState(.peepingConfirmed(strangerCount: 1, direction: nil))
+        check(!coord2.presentation.isActive, "宽限期内一直没有安全帧：先不遮")
+        sched2.advance(by: 1.1)
+        coord2.handleVisionState(.peepingConfirmed(strangerCount: 1, direction: nil))
+        check(coord2.presentation.isActive, "宽限 1 秒过后威胁仍在，重新遮挡")
+
+        let coord3 = AntiPeepCoordinator(policy: .default, now: { sched.now }, scheduler: sched)
+        coord3.setManualPeek(true)
+        check(!coord3.presentation.offersOwnerConfirm, "手动联调触发的遮挡不给「这是我」")
+    }
+
+    print("== 8. 反应方式：调暗与只提醒 ==")
+    do {
+        let sched = FakeScheduler()
+        var policy = AntiPeepPolicy.default
+        policy.responseStyle = .dim
+        let coord = AntiPeepCoordinator(policy: policy, now: { sched.now }, scheduler: sched)
+        coord.handleVisionState(.peepingConfirmed(strangerCount: 1, direction: nil))
+        check(coord.presentation.isBlurred && coord.presentation.blurRadius == 0 && coord.presentation.style == .dim,
+              "调暗：遮挡但不模糊")
+
+        coord.policy.responseStyle = .notify
+        coord.handleVisionState(.peepingConfirmed(strangerCount: 2, direction: .right))
+        check(coord.presentation.isActive && !coord.presentation.isBlurred && coord.presentation.hintText.isEmpty,
+              "只提醒：显示提示条但不挡内容，也不提示 ⌃⌥")
+        coord.setTemporaryClear(true)
+        check(!coord.temporaryClearHeld, "只提醒时按住 ⌃⌥ 不进入临时看清")
+    }
+
+    print("== 9. 主人离开：满设定时长触发一次，主人回来后重新计 ==")
+    do {
+        let sched = FakeScheduler()
+        var policy = AntiPeepPolicy.default
+        policy.awayWhenOwnerLeftAfter = 30
+        let coord = AntiPeepCoordinator(policy: policy, now: { sched.now }, scheduler: sched)
+        var fired = 0
+        coord.onOwnerLeft = { fired += 1 }
+        coord.handleVisionState(.ownerAbsent(duration: 10))
+        check(fired == 0, "离开 10 秒不触发")
+        coord.handleVisionState(.ownerAbsent(duration: 30))
+        coord.handleVisionState(.ownerAbsent(duration: 45))
+        check(fired == 1, "满 30 秒触发且只触发一次")
+        coord.handleVisionState(.ownerClear)
+        coord.handleVisionState(.ownerAbsent(duration: 31))
+        check(fired == 2, "主人回来过之后再次离开，重新触发")
+        coord.pause()
+        coord.handleVisionState(.ownerClear)
+        coord.handleVisionState(.ownerAbsent(duration: 60))
+        check(fired == 2, "暂停期间不触发")
+
+        let off = AntiPeepCoordinator(policy: .default, now: { sched.now }, scheduler: sched)
+        var offFired = false
+        off.onOwnerLeft = { offFired = true }
+        off.handleVisionState(.ownerAbsent(duration: 600))
+        check(!offFired, "默认关闭：离开再久也不触发")
+    }
 }
 
 if failures == 0 { print("\nAntiPeepSelfTest: 全部通过") } else { print("\nAntiPeepSelfTest: \(failures) 项失败") }
