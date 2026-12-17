@@ -129,6 +129,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Updater.shared.start()
             setupMainMenu()
             setupStatusItem()
+            // 菜单栏 app 启动后没有窗口，调试版双击后看起来像「没打开」：弹一句提示
+            if AppPaths.isDebugBuild {
+                AntiPeepHUD.shared.show(.info, title: "LockCurtain Debug 已启动",
+                                        detail: "点击菜单栏图标操作", symbolName: "checkmark.circle")
+            }
             overlay.onModeChange = { [weak self] mode in
                 self?.updateStatusIcon()
                 if mode == nil { Updater.shared.curtainHidden() }
