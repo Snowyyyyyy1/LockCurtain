@@ -260,9 +260,13 @@ public final class VisionGuardAdapter: VisionGuardSource {
 
     private let aligner: FaceAligner
     private var embedder: FaceEmbedder?
+    /// 正在加载的模型：开启、唤醒、解锁、录入可能同时要模型，共用同一次加载，避免重复编译或建出两个 engine
+    private var embedderLoadTask: Task<FaceEmbedder, Error>?
     private var engine: VisionGuardEngine?
     private var activeEnrollmentSession: AVCaptureSession?
     private var cancelActiveEnrollment: (() -> Void)?
+    /// 录入期间用户已取消：摄像头会话还没就绪时 cancelActiveEnrollment 为空，靠这个标记在每个 await 之后收口
+    private var enrollmentCancelRequested = false
     private var lifecycleObserversRegistered = false
     private var wakeResumeTask: Task<Void, Never>?
 
@@ -522,7 +526,7 @@ public final class VisionGuardAdapter: VisionGuardSource {
     /// 异步采集 `sampleCount` 帧清晰单一正面人脸，求质量加权均值并 L2 归一化写入 OwnerProfileStore（仅存向量）
     public func enrollOwner(
         role: FaceTemplateRole = .primary,
-        label: String = "正面",
+        label: String = FaceTemplateRole.primary.defaultLabel,
         sampleCount: Int = 5,
         timeoutSeconds: TimeInterval = 25.0,
         onSessionReady: ((AVCaptureSession, CGFloat) -> Void)? = nil,
@@ -534,6 +538,7 @@ public final class VisionGuardAdapter: VisionGuardSource {
 
         let shouldRestoreGuard = isGuardWanted
         isEnrolling = true
+        enrollmentCancelRequested = false
         enrollingProgress = "正在检查摄像头权限…"
         lastError = nil
         onStatusUpdate?()
@@ -545,6 +550,7 @@ public final class VisionGuardAdapter: VisionGuardSource {
 
         defer {
             cancelActiveEnrollment = nil
+            enrollmentCancelRequested = false
             isEnrolling = false
             enrollingProgress = ""
             onStatusUpdate?()
@@ -555,10 +561,12 @@ public final class VisionGuardAdapter: VisionGuardSource {
 
         do {
             try await Self.ensureCameraAccess(requestIfNotDetermined: true)
+            try throwIfEnrollmentCancelled()
             enrollingProgress = "正在加载本地人脸模型…"
             onStatusUpdate?()
 
             let emb = try await loadOrCreateEmbedder()
+            try throwIfEnrollmentCancelled()
             let aligner = self.aligner
             enrollingProgress = "正在采样 0/\(sampleCount)（请正对摄像头）…"
             onStatusUpdate?()
@@ -572,6 +580,8 @@ public final class VisionGuardAdapter: VisionGuardSource {
                 onFrameFeedback: onFrameFeedback
             )
 
+            // 采样刚好结束时用户关窗：不保存用户已放弃的模板
+            try throwIfEnrollmentCancelled()
             guard !samples.isEmpty else {
                 throw VisionGuardAdapterError.enrollmentTimeout(collected: 0, target: sampleCount)
             }
@@ -610,8 +620,15 @@ public final class VisionGuardAdapter: VisionGuardSource {
 
     /// 主动取消正在进行的面容录入（关闭录入窗时立即停止采集并熄灭摄像头绿灯）
     public func cancelEnrollment() {
+        if isEnrolling { enrollmentCancelRequested = true }
         cancelActiveEnrollment?()
         cancelActiveEnrollment = nil
+    }
+
+    private func throwIfEnrollmentCancelled() throws {
+        if enrollmentCancelRequested || Task.isCancelled {
+            throw VisionGuardAdapterError.enrollmentCancelled
+        }
     }
 
     /// 只读查询当前摄像头授权状态（不触发系统弹窗）
@@ -696,20 +713,18 @@ public final class VisionGuardAdapter: VisionGuardSource {
 
     private func loadOrCreateEmbedder() async throws -> FaceEmbedder {
         if let existing = embedder { return existing }
+        if let pending = embedderLoadTask { return try await pending.value }
         guard let url = modelURL, FileManager.default.fileExists(atPath: url.path) else {
             let expected = modelURL?.path ?? "Models/\(Self.defaultModelName).mlmodelc"
             throw VisionGuardAdapterError.modelMissing(expectedPath: expected)
         }
-        let loaded = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<FaceEmbedder, Error>) in
-            cameraLifecycleQueue.async {
-                do {
-                    let e = try FaceEmbedder(modelURL: url, computeUnits: .all)
-                    cont.resume(returning: e)
-                } catch {
-                    cont.resume(throwing: error)
-                }
-            }
+        // 模型编译可能要几秒，放在独立的后台任务里，不占摄像头启停队列（锁屏时停摄像头不必排队等它）
+        let task = Task.detached(priority: .userInitiated) {
+            try FaceEmbedder(modelURL: url, computeUnits: .all)
         }
+        embedderLoadTask = task
+        defer { embedderLoadTask = nil }
+        let loaded = try await task.value
         self.embedder = loaded
         return loaded
     }
@@ -717,6 +732,8 @@ public final class VisionGuardAdapter: VisionGuardSource {
     private func loadOrCreateEngine() async throws -> VisionGuardEngine {
         if let existing = engine { return existing }
         let emb = try await loadOrCreateEmbedder()
+        // 等模型期间另一个调用方可能已经建好 engine：复用它，不再建第二个
+        if let existing = engine { return existing }
         let eng = VisionGuardEngine(
             aligner: aligner,
             embedder: emb,
@@ -755,6 +772,13 @@ public final class VisionGuardAdapter: VisionGuardSource {
                     cont.resume(throwing: error)
                 }
             }
+        }
+        // 启动要等 session 真正跑起来；这期间若锁屏/睡眠/关闭防护，stopCameraOnly 看到的还是「没在跑」，
+        // 不会安排停止。这里补检查，否则摄像头会在锁屏状态下一直亮着
+        guard isGuardWanted, !isSuspendedBySystem, !isEnrolling else {
+            NSLog("VisionGuardAdapter: guard state changed while camera was starting; stopping it")
+            cameraLifecycleQueue.async { eng.stop() }
+            return
         }
         isCameraRunning = true
         state = .ownerClear
@@ -883,6 +907,11 @@ public final class VisionGuardAdapter: VisionGuardSource {
                         enrollQueue.async {
                             finish(.failure(VisionGuardAdapterError.enrollmentCancelled))
                         }
+                    }
+                    // 会话就绪前已取消：立刻收口，摄像头不继续开着
+                    if self?.enrollmentCancelRequested == true {
+                        self?.cancelActiveEnrollment?()
+                        return
                     }
                     onSessionReady?(session, aspect)
                 }

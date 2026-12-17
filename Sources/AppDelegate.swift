@@ -45,8 +45,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         openPhonePage: { [weak self] in self?.settings.show(.phone) },
         openSettings: { [weak self] in self?.settings.show() },
         toggleAntiPeep: { [weak self] wantOn in self?.setVisionGuardEnabled(wantOn) },
-        enrollPrimary: { [weak self] in self?.openEnrollWindow(role: .primary, label: "正面") },
-        enrollAlternate: { [weak self] in self?.openEnrollWindow(role: .alternate, label: "戴眼镜") },
+        enrollPrimary: { [weak self] in self?.openEnrollWindow(role: .primary) },
+        enrollAlternate: { [weak self] in self?.openEnrollWindow(role: .alternate) },
         togglePauseAntiPeep: { [weak self] in self?.togglePauseAntiPeep() },
         toggleDebugMonitor: { [weak self] in self?.toggleDebugMonitor() },
         snapshotAntiPeep: { [weak self] in
@@ -69,7 +69,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         visionGuard: visionGuard,
         antiPeep: antiPeep,
         onEnableGuard: { [weak self] in self?.setVisionGuardEnabled(true) },
-        onEnrollOwner: { [weak self] in self?.openEnrollWindow(role: .primary, label: "正面") },
+        onEnrollOwner: { [weak self] in self?.openEnrollWindow(role: .primary) },
         onVisibilityChange: { [weak self] _ in self?.updateStatusIcon() }
     )
     private let pairing = PhonePairing()
@@ -230,64 +230,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // 配对加密层自测：进程内跑，结果写到 /tmp/lockcurtain-pairtest.txt，不碰蓝牙、不退出
             PairingSelfTest.runAndWrite()
         case "guard-on":
-            switch await visionGuard.enableGuard(requestPermission: true) {
-            case .success:
-                AntiPeepHUD.shared.show(.success, title: "视觉防偷窥已开启", detail: "正在本地监控，仅主人时保持清晰", symbolName: "eye.fill")
-                return await statusWithAntiPeep()
-            case .failure(let error):
-                AntiPeepHUD.shared.show(.error, title: "无法开启视觉防偷窥", detail: error.localizedDescription)
-                var reply = await statusWithAntiPeep()
-                reply["ok"] = false
-                reply["error"] = error.localizedDescription
-                return reply
+            // 与菜单同一条路径：暂停中会一并恢复监控
+            if let error = await enableVisionGuard() {
+                return await failureReply(error)
             }
+            return await statusWithAntiPeep()
         case "guard-off":
-            visionGuard.disableGuard()
-            if !antiPeep.manualOverride { antiPeep.reset() }
-            AntiPeepHUD.shared.show(.info, title: "视觉防偷窥已关闭", detail: "摄像头已停机", symbolName: "eye.slash")
+            disableVisionGuard()
             return await statusWithAntiPeep()
         case "enroll-owner":
-            switch await visionGuard.enrollOwner(role: .primary, label: "正面") {
-            case .success(let template):
-                var reply = await statusWithAntiPeep()
-                reply["enrolledTemplate"] = [
-                    "id": template.id.uuidString,
-                    "label": template.label,
-                    "role": template.role.rawValue,
-                ]
-                return reply
-            case .failure(let error):
-                var reply = await statusWithAntiPeep()
-                reply["ok"] = false
-                reply["error"] = error.localizedDescription
-                return reply
-            }
+            return await enrollReply(role: .primary)
         case "enroll-owner-alt":
-            switch await visionGuard.enrollOwner(role: .alternate, label: "戴眼镜") {
-            case .success(let template):
-                var reply = await statusWithAntiPeep()
-                reply["enrolledTemplate"] = [
-                    "id": template.id.uuidString,
-                    "label": template.label,
-                    "role": template.role.rawValue,
-                ]
-                return reply
-            case .failure(let error):
-                var reply = await statusWithAntiPeep()
-                reply["ok"] = false
-                reply["error"] = error.localizedDescription
-                return reply
-            }
+            return await enrollReply(role: .alternate)
         case "clear-owner":
             switch visionGuard.clearOwnerTemplates() {
             case .success:
                 if !antiPeep.manualOverride { antiPeep.reset() }
                 return await statusWithAntiPeep()
             case .failure(let error):
-                var reply = await statusWithAntiPeep()
-                reply["ok"] = false
-                reply["error"] = error.localizedDescription
-                return reply
+                return await failureReply(error)
             }
         case "peek-on":
             antiPeep.setManualPeek(true)
@@ -296,12 +257,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             antiPeep.setManualPeek(false)
             return await statusWithAntiPeep()
         case "peek-pause":
-            antiPeep.pause()
-            AntiPeepHUD.shared.show(.info, title: "防偷窥已暂停 15 分钟", detail: "到期后自动恢复监控", symbolName: "pause.circle.fill")
+            pauseAntiPeep15m()
             return await statusWithAntiPeep()
         case "peek-resume":
-            antiPeep.resume()
-            AntiPeepHUD.shared.show(.success, title: "防偷窥已恢复监控", symbolName: "eye.fill")
+            resumeAntiPeep()
             return await statusWithAntiPeep()
         case "peek-clear-on":
             antiPeep.setTemporaryClear(true)
@@ -785,52 +744,85 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func setVisionGuardEnabled(_ enabled: Bool) {
-        if !enabled {
-            visionGuard.disableGuard()
-            if !antiPeep.manualOverride { antiPeep.reset() }
-            AntiPeepHUD.shared.show(.info, title: "视觉防偷窥已关闭", detail: "前置摄像头已停机", symbolName: "eye.slash")
+        guard enabled else {
+            disableVisionGuard()
             return
         }
         if !visionGuard.hasTemplates {
             AntiPeepHUD.shared.show(.warning, title: "请先录入主人面容", detail: "已为你打开可视化面容录入窗口")
-            openEnrollWindow(role: .primary, label: "正面")
-            return
-        }
-        if !visionGuard.isModelAvailable {
-            let msg = VisionGuardAdapterError.modelMissing(
-                expectedPath: visionGuard.modelURL?.path ?? "Models/\(VisionGuardAdapter.defaultModelName).mlmodelc"
-            ).localizedDescription
-            AntiPeepHUD.shared.show(.error, title: "缺少人脸识别模型", detail: msg)
+            openEnrollWindow(role: .primary)
             return
         }
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            switch await self.visionGuard.enableGuard(requestPermission: true) {
-            case .success:
-                if self.antiPeep.isPaused { self.antiPeep.resume() }
-                AntiPeepHUD.shared.show(
-                    .success,
-                    title: "视觉防偷窥已开启",
-                    detail: "本地实时监控中（共 \(self.visionGuard.templateCount) 条模板）",
-                    symbolName: "eye.fill"
-                )
-            case .failure(let error):
-                AntiPeepHUD.shared.show(.error, title: "无法开启视觉防偷窥", detail: error.localizedDescription)
-                self.showVisionGuardAlert(title: "无法开启视觉防偷窥", error: error)
-            }
+            guard let self, let error = await self.enableVisionGuard() else { return }
+            self.showVisionGuardAlert(title: "无法开启视觉防偷窥", error: error)
         }
     }
 
+    /// 开启视觉防偷窥（菜单与 socket 共用）：成功时解除暂停并提示，失败时提示并返回错误
+    private func enableVisionGuard() async -> Error? {
+        if !visionGuard.isModelAvailable {
+            let error = VisionGuardAdapterError.modelMissing(
+                expectedPath: visionGuard.modelURL?.path ?? "Models/\(VisionGuardAdapter.defaultModelName).mlmodelc"
+            )
+            AntiPeepHUD.shared.show(.error, title: "缺少人脸识别模型", detail: error.localizedDescription)
+            return error
+        }
+        switch await visionGuard.enableGuard(requestPermission: true) {
+        case .success:
+            if antiPeep.isPaused { antiPeep.resume() }
+            AntiPeepHUD.shared.show(
+                .success,
+                title: "视觉防偷窥已开启",
+                detail: "本地实时监控中（共 \(visionGuard.templateCount) 条模板）",
+                symbolName: "eye.fill"
+            )
+            return nil
+        case .failure(let error):
+            AntiPeepHUD.shared.show(.error, title: "无法开启视觉防偷窥", detail: error.localizedDescription)
+            return error
+        }
+    }
+
+    /// 关闭视觉防偷窥（菜单与 socket 共用）
+    private func disableVisionGuard() {
+        visionGuard.disableGuard()
+        if !antiPeep.manualOverride { antiPeep.reset() }
+        AntiPeepHUD.shared.show(.info, title: "视觉防偷窥已关闭", detail: "摄像头已停机", symbolName: "eye.slash")
+    }
+
+    private func enrollReply(role: FaceTemplateRole) async -> [String: Any] {
+        switch await visionGuard.enrollOwner(role: role, label: role.defaultLabel) {
+        case .success(let template):
+            var reply = await statusWithAntiPeep()
+            reply["enrolledTemplate"] = [
+                "id": template.id.uuidString,
+                "label": template.label,
+                "role": template.role.rawValue,
+            ]
+            return reply
+        case .failure(let error):
+            return await failureReply(error)
+        }
+    }
+
+    private func failureReply(_ error: Error) async -> [String: Any] {
+        var reply = await statusWithAntiPeep()
+        reply["ok"] = false
+        reply["error"] = error.localizedDescription
+        return reply
+    }
+
     @objc private func enrollOwnerPrimary() {
-        openEnrollWindow(role: .primary, label: "正面")
+        openEnrollWindow(role: .primary)
     }
 
     @objc private func enrollOwnerAlternate() {
-        openEnrollWindow(role: .alternate, label: "戴眼镜")
+        openEnrollWindow(role: .alternate)
     }
 
-    private func openEnrollWindow(role: FaceTemplateRole, label: String) {
-        faceEnrollWindow.show(role: role, label: label)
+    private func openEnrollWindow(role: FaceTemplateRole) {
+        faceEnrollWindow.show(role: role, label: role.defaultLabel)
     }
 
     @objc private func clearOwnerTemplates() {

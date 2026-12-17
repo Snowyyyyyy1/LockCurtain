@@ -11,6 +11,14 @@ import Security
 public enum FaceTemplateRole: String, Codable, Sendable, Equatable {
     case primary
     case alternate
+
+    /// 各入口（菜单、录入窗、socket）统一用的模板标签；同角色同标签的备用模板会互相替换
+    public var defaultLabel: String {
+        switch self {
+        case .primary: return "正面"
+        case .alternate: return "戴眼镜"
+        }
+    }
 }
 
 /// 单条主人人脸特征模板（仅存 L2 归一化向量，绝不含原始图像）
@@ -184,19 +192,24 @@ public final class OwnerProfileStore {
             modelIdentifier: modelIdentifier
         )
 
+        // 先改副本，落盘成功后再提交到缓存，避免写盘失败时内存与磁盘不一致
+        var next = cachedProfile
         if let ownerName, !ownerName.isEmpty {
-            cachedProfile.ownerName = ownerName
+            next.ownerName = ownerName
         }
 
         if role == .primary {
-            cachedProfile.templates.removeAll { $0.role == .primary && $0.modelIdentifier == modelIdentifier }
-            cachedProfile.templates.insert(template, at: 0)
+            next.templates.removeAll { $0.role == .primary && $0.modelIdentifier == modelIdentifier }
+            next.templates.insert(template, at: 0)
         } else {
-            cachedProfile.templates.append(template)
+            // 同名备用模板（如重复录「戴眼镜」）替换旧的，不无限追加；模板越多每帧比对越慢
+            next.templates.removeAll { $0.role == role && $0.label == label && $0.modelIdentifier == modelIdentifier }
+            next.templates.append(template)
         }
-        cachedProfile.updatedAt = Date()
+        next.updatedAt = Date()
 
-        try saveToBackendLocked(cachedProfile)
+        try saveToBackendLocked(next)
+        cachedProfile = next
         return template
     }
 
@@ -204,17 +217,19 @@ public final class OwnerProfileStore {
     public func removeTemplate(id: UUID) throws {
         lock.lock()
         defer { lock.unlock() }
-        cachedProfile.templates.removeAll { $0.id == id }
-        cachedProfile.updatedAt = Date()
-        try saveToBackendLocked(cachedProfile)
+        var next = cachedProfile
+        next.templates.removeAll { $0.id == id }
+        next.updatedAt = Date()
+        try saveToBackendLocked(next)
+        cachedProfile = next
     }
 
     /// 清空全部模板并移除持久化记录
     public func clearAll() throws {
         lock.lock()
         defer { lock.unlock() }
-        cachedProfile = OwnerFaceProfile()
         try deleteFromBackendLocked()
+        cachedProfile = OwnerFaceProfile()
     }
 
     /// 从存储后端重新加载
@@ -252,10 +267,23 @@ public final class OwnerProfileStore {
         switch backend {
         case .file(let url):
             let dir = url.deletingLastPathComponent()
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            try data.write(to: url, options: [.atomic])
-            // 仅当前用户可读写（0600），防止本机其他用户读取主人面部特征向量
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            // 新建目录 0700、文件 0600：防止本机其他用户读取主人面部特征向量。
+            // 先写同目录临时文件并设好权限再原子替换，文件不会以默认权限出现
+            try FileManager.default.createDirectory(
+                at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let tmp = dir.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+            guard FileManager.default.createFile(atPath: tmp.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+                throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: tmp.path])
+            }
+            do {
+                try data.write(to: tmp)
+                guard rename(tmp.path, url.path) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+            } catch {
+                try? FileManager.default.removeItem(at: tmp)
+                throw error
+            }
         case .keychain(let service, let account):
             try writeKeychain(data, service: service, account: account)
         }

@@ -253,6 +253,10 @@ do {
     let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
     check(perms == 0o600, String(format: "模板文件权限为 0600 (实际=%o)", perms))
 
+    // 重复录同名备用模板：替换旧的，不追加
+    _ = try store.addTemplate(embedding: [0, 3, 4, 0], role: .alternate, label: "戴眼镜", modelIdentifier: "test_v1")
+    check(store.profile.templates.count == 2, "同名备用模板重复录入时替换而不追加")
+
     let reloaded = try OwnerProfileStore(backend: .file(tmpURL))
     check(reloaded.profile.templates.count == 2, "重新加载保留 Primary + Alternate 多模板")
 

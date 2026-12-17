@@ -216,6 +216,15 @@ await MainActor.run {
         coord.setTemporaryClear(false)
         check(!coord.presentation.isActive, "空闲松开仍保持隐藏")
 
+        // 空闲时按下（没有松开）不留标记：之后出现旁人仍正常模糊
+        coord.setTemporaryClear(true)
+        coord.handleVisionState(.peepingConfirmed(strangerCount: 1, direction: nil))
+        check(coord.presentation.isBlurred && coord.presentation.blurRadius == 40.0,
+              "空闲时按下的清晰键不残留，旁人出现照常模糊")
+        coord.handleVisionState(.ownerClear)
+        sched.advance(by: 1.3)
+        check(!coord.presentation.isActive, "旁人离开后会话结束")
+
         // 遮挡期间按住清晰键：会话保持 active，模糊归零
         coord.handleVisionState(.peepingConfirmed(strangerCount: 1, direction: nil))
         check(coord.presentation.isBlurred && coord.presentation.blurRadius == 40.0, "进入模糊")

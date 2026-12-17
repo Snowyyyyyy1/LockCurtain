@@ -205,8 +205,10 @@ final class AntiPeepCoordinator {
     /// 主人按住/松开临时清晰窥屏快捷键时调用：
     /// 仅在处于遮挡态时生效，按住期间模糊半径平滑降至 0，松开后若威胁仍在则立即恢复模糊
     func setTemporaryClear(_ holding: Bool) {
-        guard temporaryClearHeld != holding else { return }
-        temporaryClearHeld = holding
+        // 不在遮挡态时忽略：否则标记会残留，下次检测到旁人时直接以 0 模糊半径「遮挡」
+        let effective = holding && isShielding
+        guard temporaryClearHeld != effective else { return }
+        temporaryClearHeld = effective
         refreshPhaseAndPresentation()
     }
 
@@ -338,6 +340,7 @@ final class AntiPeepCoordinator {
 
     private func disengageShield() {
         isShielding = false
+        temporaryClearHeld = false
         activeStatusText = ""
         refreshPhaseAndPresentation()
     }

@@ -212,7 +212,7 @@ private final class FaceEnrollViewModel: ObservableObject {
 
     @Published var stage: Stage = .idle
     @Published var role: FaceTemplateRole = .primary
-    @Published var label: String = "正面"
+    @Published var label: String = FaceTemplateRole.primary.defaultLabel
     @Published var previewSession: AVCaptureSession?
     @Published var videoAspect: CGFloat = 4.0 / 3.0
     @Published var faceBoxes: [CGRect] = []
@@ -292,7 +292,7 @@ private final class FaceEnrollViewModel: ObservableObject {
     }
 
     func startAlternate() {
-        begin(role: .alternate, label: "戴眼镜/弱光")
+        begin(role: .alternate, label: FaceTemplateRole.alternate.defaultLabel)
     }
 
     func enableGuardNow() {
