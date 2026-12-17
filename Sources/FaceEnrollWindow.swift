@@ -2,8 +2,8 @@
 //
 // [INPUT]: 依赖 AppKit、SwiftUI、AVFoundation、VisionGuardAdapter、AntiPeepHUD、OwnerProfileStore
 // [OUTPUT]: 导出 LiveCameraPreviewView、CameraOverlayMapper、FaceEnrollWindowController
-// [POS]: 面容建档交互入口（主模板正面 / 追加模板），提供实时摄像头画面、Vision 人脸框叠画、
-//        0/5→5/5 进度条、质量分、相机权限引导与录入成功后一键开启防偷窥
+// [POS]: 面容建档交互入口（主模板 / 追加模板），提供实时摄像头画面、Vision 人脸框叠画、
+//        面容 ID 式转头圆环（先正对定基准，再转头点亮 12 段刻度）、质量分、相机权限引导与录入成功后一键开启防偷窥
 // [PROTOCOL]: Update this header on change, then check GEMINI.md
 
 import AppKit
@@ -216,8 +216,8 @@ private final class FaceEnrollViewModel: ObservableObject {
     @Published var previewSession: AVCaptureSession?
     @Published var videoAspect: CGFloat = 4.0 / 3.0
     @Published var faceBoxes: [CGRect] = []
-    @Published var collectedSamples: Int = 0
-    @Published var targetSamples: Int = 5
+    /// 最近一帧的转头覆盖进度（圆环每段、正面帧数、当前头部朝向）
+    @Published var pose: EnrollmentFrameFeedback?
     @Published var latestQuality: Float?
     @Published var guidanceText: String = "准备开启前置摄像头…"
     @Published var isAcceptableFrame: Bool = false
@@ -239,8 +239,7 @@ private final class FaceEnrollViewModel: ObservableObject {
         self.role = role
         self.label = label
         self.faceBoxes = []
-        self.collectedSamples = 0
-        self.targetSamples = 5
+        self.pose = nil
         self.latestQuality = nil
         self.isAcceptableFrame = false
         self.previewSession = nil
@@ -318,7 +317,7 @@ private final class FaceEnrollViewModel: ObservableObject {
     private func startCaptureTask() {
         stage = .loadingModel
         guidanceText = "正在加载端侧人脸模型并打开摄像头…"
-        collectedSamples = 0
+        pose = nil
         faceBoxes = []
         latestQuality = nil
         isAcceptableFrame = false
@@ -331,20 +330,19 @@ private final class FaceEnrollViewModel: ObservableObject {
             let result = await self.visionGuard.enrollOwner(
                 role: targetRole,
                 label: targetLabel,
-                sampleCount: 5,
-                timeoutSeconds: 30.0,
+                poseSweep: true,
+                timeoutSeconds: 40.0,
                 onSessionReady: { [weak self] session, aspect in
                     guard let self else { return }
                     self.videoAspect = aspect
                     self.previewSession = session
                     self.stage = .capturing
-                    self.guidanceText = "请正对镜头，保持光线充足"
+                    self.guidanceText = "先正对镜头，保持不动"
                 },
                 onFrameFeedback: { [weak self] fb in
                     guard let self else { return }
                     self.faceBoxes = fb.faceBoxes
-                    self.collectedSamples = fb.collectedSamples
-                    self.targetSamples = fb.targetSamples
+                    self.pose = fb
                     self.latestQuality = fb.latestQuality
                     self.guidanceText = fb.guidanceText
                     self.isAcceptableFrame = fb.isAcceptableFrame
@@ -358,7 +356,6 @@ private final class FaceEnrollViewModel: ObservableObject {
             switch result {
             case .success(let template):
                 let total = self.visionGuard.templateCount
-                self.collectedSamples = self.targetSamples
                 self.stage = .succeeded(label: template.label, totalCount: total)
                 AntiPeepHUD.shared.show(
                     .success,
@@ -409,9 +406,9 @@ private struct FaceEnrollView: View {
 
     private var headerSection: some View {
         VStack(spacing: 4) {
-            Text(model.role == .primary ? "录入主人正面面容" : "追加主人面容模板")
+            Text(model.role == .primary ? "录入主人面容" : "追加主人面容（\(model.label)）")
                 .font(.system(size: 17, weight: .semibold))
-            Text("仅在本地提取并保存 512 维特征向量，绝不保存或上传任何照片。")
+            Text("先正对镜头，再像设置面容 ID 一样慢慢转头画一圈。只在本地保存特征向量，不保存也不上传照片。")
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -429,7 +426,7 @@ private struct FaceEnrollView: View {
                 LiveCameraPreviewView(session: model.previewSession, mirrored: true)
                     .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
                 faceBoxOverlay
-                guideRingOverlay
+                EnrollPoseRing(pose: model.pose, acceptable: model.isAcceptableFrame)
                 topGuidancePill
 
             case .loadingModel:
@@ -546,16 +543,6 @@ private struct FaceEnrollView: View {
         }
     }
 
-    private var guideRingOverlay: some View {
-        Ellipse()
-            .strokeBorder(
-                model.isAcceptableFrame ? Color.green.opacity(0.65) : Color.white.opacity(0.35),
-                style: StrokeStyle(lineWidth: 2, dash: [6, 6])
-            )
-            .frame(width: 170, height: 215)
-            .allowsHitTesting(false)
-    }
-
     private var faceBoxOverlay: some View {
         GeometryReader { geo in
             Canvas { ctx, size in
@@ -601,7 +588,7 @@ private struct FaceEnrollView: View {
     private var statusAndProgressSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("采样进度 \(model.collectedSamples)/\(model.targetSamples)")
+                Text(progressTitle)
                     .font(.system(size: 13, weight: .semibold).monospacedDigit())
                 Spacer()
                 if let q = model.latestQuality {
@@ -615,23 +602,21 @@ private struct FaceEnrollView: View {
                 }
             }
 
-            ProgressView(
-                value: Double(model.collectedSamples),
-                total: Double(max(1, model.targetSamples))
-            )
-            .progressViewStyle(.linear)
-            .tint(model.collectedSamples >= model.targetSamples ? .green : .accentColor)
-
-            HStack(spacing: 6) {
-                ForEach(0..<max(1, model.targetSamples), id: \.self) { idx in
-                    Capsule()
-                        .fill(idx < model.collectedSamples ? Color.green : Color.secondary.opacity(0.22))
-                        .frame(height: 4)
-                }
-            }
+            ProgressView(value: model.pose?.progress ?? 0)
+                .progressViewStyle(.linear)
+                .tint((model.pose?.progress ?? 0) >= 1 ? .green : .accentColor)
+                .animation(.easeOut(duration: 0.25), value: model.pose?.progress ?? 0)
         }
         .padding(12)
         .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var progressTitle: String {
+        guard let pose = model.pose else { return "准备中" }
+        if pose.centerCollected < pose.centerTarget {
+            return "正面 \(pose.centerCollected)/\(pose.centerTarget)"
+        }
+        return "正面 ✓ · 转头 \(min(pose.collectedSegments, pose.requiredSegments))/\(pose.requiredSegments)"
     }
 
     private var footerButtons: some View {
@@ -669,3 +654,78 @@ private struct FaceEnrollView: View {
         }
     }
 }
+
+// ============================================================================
+// MARK: - 转头圆环（像设置面容 ID：先正对定基准，再转头把一圈刻度点亮）
+// ============================================================================
+
+private struct EnrollPoseRing: View {
+    let pose: EnrollmentFrameFeedback?
+    let acceptable: Bool
+
+    private static let radius: CGFloat = 112
+    private static let tickLength: CGFloat = 14
+    /// 头部偏移（约为眼距比例）换算到圆环上的点：偏移 0.45 时贴到圆环
+    private static let offsetScale: CGFloat = 112 / 0.45
+
+    var body: some View {
+        let segments = pose?.coveredSegments ?? []
+        let centerFraction = pose.map { Double($0.centerCollected) / Double(max(1, $0.centerTarget)) } ?? 0
+        let ringPhase = centerFraction >= 1 && !segments.isEmpty
+        ZStack {
+            // 圆外压暗，视线集中在圆里
+            Rectangle()
+                .fill(Color.black.opacity(0.45))
+                .mask(
+                    Rectangle()
+                        .overlay(Circle().frame(width: Self.radius * 2 - 6, height: Self.radius * 2 - 6).blendMode(.destinationOut))
+                        .compositingGroup()
+                )
+            // 正面阶段：内圈进度
+            Circle()
+                .trim(from: 0, to: centerFraction)
+                .stroke(Color.white.opacity(ringPhase ? 0 : 0.85), style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+                .frame(width: Self.radius * 2 - 18, height: Self.radius * 2 - 18)
+                .animation(.easeOut(duration: 0.25), value: centerFraction)
+            // 转头阶段：一圈刻度
+            ForEach(0..<EnrollmentPoseCoverage.segmentCount, id: \.self) { i in
+                ForEach(0..<3, id: \.self) { k in
+                    tick(index: i, sub: k, lit: segments.indices.contains(i) && segments[i], active: ringPhase)
+                }
+            }
+            if ringPhase, let offset = pose?.headOffset {
+                let p = clamped(offset)
+                Circle()
+                    .fill(Color.white)
+                    .frame(width: 9, height: 9)
+                    .shadow(color: .black.opacity(0.5), radius: 2)
+                    .offset(x: p.x, y: -p.y)
+                    .animation(.linear(duration: 0.08), value: p)
+            }
+        }
+        .allowsHitTesting(false)
+    }
+
+    /// 每段画 3 根刻度，点亮时整段一起变绿
+    private func tick(index: Int, sub: Int, lit: Bool, active: Bool) -> some View {
+        let segmentWidth = 360.0 / Double(EnrollmentPoseCoverage.segmentCount)
+        // 第 0 段以屏幕右方为中心，逆时针递增；SwiftUI 角度顺时针为正，取负
+        let degrees = -(Double(index) * segmentWidth + (Double(sub) - 1) * segmentWidth / 3)
+        return Capsule()
+            .fill(lit ? Color.green : Color.white.opacity(active ? 0.45 : 0.22))
+            .frame(width: Self.tickLength, height: 3)
+            .offset(x: Self.radius + Self.tickLength / 2)
+            .rotationEffect(.degrees(degrees))
+            .scaleEffect(lit ? 1.08 : 1)
+            .animation(.spring(response: 0.3, dampingFraction: 0.7), value: lit)
+    }
+
+    private func clamped(_ offset: CGPoint) -> CGPoint {
+        let p = CGPoint(x: offset.x * Self.offsetScale, y: offset.y * Self.offsetScale)
+        let r = hypot(p.x, p.y)
+        let limit = Self.radius - 8
+        return r > limit ? CGPoint(x: p.x / r * limit, y: p.y / r * limit) : p
+    }
+}
+

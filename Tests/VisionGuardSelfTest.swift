@@ -340,6 +340,46 @@ do {
     check(store.learnedTemplates(matchingModel: "test_v1").isEmpty, "重录正面时作废旧锚点下学到的模板")
 }
 
+print("== 5c. 转头录入覆盖（EnrollmentPoseCoverage）==")
+do {
+    func lm(noseX: CGFloat, noseY: CGFloat) -> FivePointLandmarks {
+        FivePointLandmarks(leftEye: CGPoint(x: 100, y: 100), rightEye: CGPoint(x: 200, y: 100),
+                           noseTip: CGPoint(x: 150 + noseX * 100, y: 160 + noseY * 100),
+                           leftMouth: CGPoint(x: 115, y: 210), rightMouth: CGPoint(x: 185, y: 210))
+    }
+    let frontal = EnrollmentPoseCoverage.rawNoseOffset(lm(noseX: 0, noseY: 0))!
+    check(abs(frontal.x) < 1e-9 && abs(frontal.y - 0.6) < 1e-9, "鼻尖偏移按眼距归一化")
+
+    var cov = EnrollmentPoseCoverage(centerTarget: 4, requiredSegments: 8, minimumSegmentsOnTimeout: 4)
+    let e: [Float] = [1, 0, 0, 0]
+    check(cov.classify(raw: CGPoint(x: 0.3, y: 0.6), yaw: nil, pitch: nil) == .notOnRing, "正面阶段：侧着脸不算正面")
+    check(cov.classify(raw: frontal, yaw: 0.4, pitch: 0) == .notOnRing, "正面阶段：Vision 头姿偏大也不算正面")
+    for _ in 0..<4 { cov.record(cov.classify(raw: frontal, yaw: 0, pitch: 0), raw: frontal, embedding: e, quality: 0.6) }
+    check(cov.isCenterDone && cov.baseline == frontal, "正面采满后用平均鼻尖偏移定基准")
+
+    // 原图鼻尖往右 = 用户往自己左边转；镜像预览里在屏幕左边，应点亮左侧（第 6 段）
+    check(cov.classify(raw: CGPoint(x: 0.3, y: 0.6), yaw: nil, pitch: nil) == .segment(6), "向左转点亮屏幕左侧")
+    check(cov.classify(raw: CGPoint(x: -0.3, y: 0.6), yaw: nil, pitch: nil) == .segment(0), "向右转点亮屏幕右侧")
+    check(cov.classify(raw: CGPoint(x: 0, y: 0.3), yaw: nil, pitch: nil) == .segment(3), "抬头（鼻尖在图里上移）点亮上方")
+    check(cov.classify(raw: CGPoint(x: 0.05, y: 0.6), yaw: nil, pitch: nil) == .notOnRing, "转得不够不算")
+    check(cov.classify(raw: CGPoint(x: 1.2, y: 0.6), yaw: nil, pitch: nil) == .notOnRing, "偏移大到不可信不算")
+
+    for (i, seg) in [0, 1, 3, 5].enumerated() {
+        let angle = Double(seg) * Double.pi / 6
+        let raw = CGPoint(x: 0 - 0.3 * cos(angle), y: 0.6 - 0.3 * sin(angle))
+        check(cov.record(cov.classify(raw: raw, yaw: nil, pitch: nil), raw: raw, embedding: e, quality: 0.4),
+              "第 \(i + 1) 个方向段采样")
+    }
+    let dup = CGPoint(x: -0.3, y: 0.6)
+    check(!cov.record(cov.classify(raw: dup, yaw: nil, pitch: nil), raw: dup, embedding: e, quality: 0.4), "同一段不重复采")
+    check(!cov.isComplete && cov.isAcceptableOnTimeout, "采到 4 段：未完成，但超时可以保存")
+    let labels = cov.templates(label: "正面").map(\.label)
+    check(labels == ["正面", "正面·向右", "正面·抬头", "正面·向左"], "模板：正面一条加每个采到的方向一条")
+
+    let frontOnly = EnrollmentPoseCoverage(centerTarget: 5, requiredSegments: 0)
+    check(frontOnly.coveredSegments.isEmpty && !frontOnly.isComplete, "只录正面：没有圆环")
+}
+
 print("== 5. OwnerProfileStore 持久化 ==")
 do {
     let tmpURL = FileManager.default.temporaryDirectory

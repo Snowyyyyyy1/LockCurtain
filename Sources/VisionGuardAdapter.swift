@@ -1,7 +1,7 @@
 // VisionGuardAdapter.swift —— VisionGuardEngine 与 AntiPeepCoordinator 的桥接适配器
 //
 // [INPUT]: 依赖 AppKit、AVFoundation、VisionGuardEngine、FaceAligner、FaceEmbedder、OwnerProfileStore、AntiPeepTypes
-// [OUTPUT]: 导出 VisionGuardAdapterError、EnrollmentFrameFeedback、VisionGuardAdapter
+// [OUTPUT]: 导出 VisionGuardAdapterError、EnrollmentFrameFeedback、EnrollmentPoseCoverage、VisionGuardAdapter
 // [POS]: 实现 VisionGuardSource，将后台相机/ANE 管线安全桥接到 MainActor；提供按需懒加载、锁屏/休眠停机、
 //        可视化交互面容录入（带预览会话与逐帧反馈及取消）、零开销可开关调试诊断回调及调试用人脸小图导出
 // [PROTOCOL]: Update this header on change, then check GEMINI.md
@@ -42,7 +42,7 @@ public enum VisionGuardAdapterError: Error, LocalizedError {
         case .failedToConfigureSession:
             return "无法初始化摄像头视频采集管线。"
         case .enrollmentTimeout(let collected, let target):
-            return "面容录入超时（仅采集到 \(collected)/\(target) 帧清晰单一正面人脸）。请保持光线充足、正对摄像头且画面中只有你本人后重试。"
+            return "面容录入超时（仅采集到 \(collected)/\(target) 帧）。请保持光线充足、画面中只有你本人，先正对镜头，再慢慢转头画圈后重试。"
         case .enrollmentCancelled:
             return "已取消面容录入。"
         case .cameraNotRunning:
@@ -51,64 +51,195 @@ public enum VisionGuardAdapterError: Error, LocalizedError {
     }
 }
 
-/// 录入过程中每一帧的实时视觉反馈（供 FaceEnrollWindow 叠画人脸框、进度与引导文案）
+/// 录入过程中每一帧的实时视觉反馈（供 FaceEnrollWindow 叠画人脸框、转头圆环与引导文案）
 public struct EnrollmentFrameFeedback: Sendable, Equatable {
     /// 归一化人脸框（左上角原点 0...1）
     public let faceBoxes: [CGRect]
     public let faceCount: Int
-    public let collectedSamples: Int
-    public let targetSamples: Int
     public let latestQuality: Float?
     public let guidanceText: String
     public let isAcceptableFrame: Bool
+    /// 正面已采几帧 / 要几帧
+    public let centerCollected: Int
+    public let centerTarget: Int
+    /// 圆环每段是否已采到（长度 EnrollmentPoseCoverage.segmentCount；只录正面时为空）
+    public let coveredSegments: [Bool]
+    public let requiredSegments: Int
+    /// 当前头部朝向在镜像预览里的偏移（x 向右、y 向上，单位约为眼距）；还没定基准或没看到脸时为 nil
+    public let headOffset: CGPoint?
 
-    public init(
-        faceBoxes: [CGRect],
-        faceCount: Int,
-        collectedSamples: Int,
-        targetSamples: Int,
-        latestQuality: Float?,
-        guidanceText: String,
-        isAcceptableFrame: Bool
-    ) {
-        self.faceBoxes = faceBoxes
-        self.faceCount = faceCount
-        self.collectedSamples = collectedSamples
-        self.targetSamples = targetSamples
-        self.latestQuality = latestQuality
-        self.guidanceText = guidanceText
-        self.isAcceptableFrame = isAcceptableFrame
+    public var collectedSegments: Int { coveredSegments.filter { $0 }.count }
+    /// 0...1 总进度
+    public var progress: Double {
+        let total = centerTarget + requiredSegments
+        guard total > 0 else { return 0 }
+        return Double(min(centerCollected, centerTarget) + min(collectedSegments, requiredSegments)) / Double(total)
     }
 }
 
 // ============================================================================
-// MARK: - 异步 5 帧主人面容采样委托
+// MARK: - 录入头部姿态覆盖（像 Face ID 一样转头画圈）
+// ============================================================================
+
+/// 先正对镜头采几帧定基准，再转头画圈，圆环每段采一帧。
+/// 朝向用 5 点关键点算：鼻尖相对双眼中点的偏移 ÷ 眼距，减去正对时的基准。
+/// 不用 Vision 的 yaw / pitch 定方向：它们的正负约定没有文档保证，而鼻尖偏移和预览画面天然一致。
+/// 纯值类型，不碰摄像头，自测直接覆盖
+public struct EnrollmentPoseCoverage: Sendable {
+    public static let segmentCount = 12
+    /// 正面要采几帧
+    public let centerTarget: Int
+    /// 圆环至少要采到几段；0 表示只录正面
+    public let requiredSegments: Int
+    /// 超时时正面采满、圆环采到这么多段也算录入成功（转不到头的方向不强求）
+    public let minimumSegmentsOnTimeout: Int
+    /// 正对的判定：鼻尖水平偏移（眼距比例）与 Vision 头姿绝对值上限（弧度，只看大小不看正负）
+    public var centerMaxNoseX = 0.12
+    public var centerMaxYaw = 0.22
+    public var centerMaxPitch = 0.28
+    /// 相对基准的偏移落在这个区间才算转到了某个方向；更大多半是关键点失准
+    public var ringRadius: ClosedRange<Double> = 0.14...0.70
+
+    public private(set) var baseline: CGPoint?
+    private var centerRaw: [CGPoint] = []
+    public private(set) var centerSamples: [(embedding: [Float], quality: Float)] = []
+    public private(set) var segmentSamples: [Int: (embedding: [Float], quality: Float)] = [:]
+
+    public init(centerTarget: Int, requiredSegments: Int, minimumSegmentsOnTimeout: Int? = nil) {
+        self.centerTarget = max(1, centerTarget)
+        self.requiredSegments = min(max(0, requiredSegments), Self.segmentCount)
+        self.minimumSegmentsOnTimeout = min(minimumSegmentsOnTimeout ?? self.requiredSegments, self.requiredSegments)
+    }
+
+    public enum Bin: Equatable {
+        /// 正对镜头（定基准阶段）
+        case center
+        /// 转到了圆环的第 i 段（0 = 屏幕右方，逆时针递增）
+        case segment(Int)
+        /// 已转向但幅度不够，或幅度大到不可信
+        case notOnRing
+    }
+
+    public var isCenterDone: Bool { centerSamples.count >= centerTarget }
+    public var isComplete: Bool { isCenterDone && segmentSamples.count >= requiredSegments }
+    public var isAcceptableOnTimeout: Bool { isCenterDone && segmentSamples.count >= minimumSegmentsOnTimeout }
+    public var coveredSegments: [Bool] {
+        requiredSegments == 0 ? [] : (0..<Self.segmentCount).map { segmentSamples[$0] != nil }
+    }
+
+    /// 鼻尖相对双眼中点的偏移（图像坐标，左上原点，单位为眼距）
+    public static func rawNoseOffset(_ lm: FivePointLandmarks) -> CGPoint? {
+        let iod = hypot(lm.rightEye.x - lm.leftEye.x, lm.rightEye.y - lm.leftEye.y)
+        guard iod > 1 else { return nil }
+        let midX = (lm.leftEye.x + lm.rightEye.x) / 2
+        let midY = (lm.leftEye.y + lm.rightEye.y) / 2
+        return CGPoint(x: (lm.noseTip.x - midX) / iod, y: (lm.noseTip.y - midY) / iod)
+    }
+
+    /// 相对基准、换算到镜像预览的偏移：预览左右镜像，x 取反；图像 y 向下、屏幕 y 向上，y 也取反
+    public func screenOffset(raw: CGPoint) -> CGPoint? {
+        guard let baseline else { return nil }
+        return CGPoint(x: -(raw.x - baseline.x), y: -(raw.y - baseline.y))
+    }
+
+    public func classify(raw: CGPoint, yaw: Double?, pitch: Double?) -> Bin {
+        if !isCenterDone {
+            let frontal = abs(raw.x) <= centerMaxNoseX
+                && abs(yaw ?? 0) <= centerMaxYaw && abs(pitch ?? 0) <= centerMaxPitch
+            return frontal ? .center : .notOnRing
+        }
+        guard let offset = screenOffset(raw: raw) else { return .notOnRing }
+        let r = hypot(offset.x, offset.y)
+        guard ringRadius.contains(r) else { return .notOnRing }
+        let width = 2 * Double.pi / Double(Self.segmentCount)
+        var angle = atan2(offset.y, offset.x) + width / 2
+        if angle < 0 { angle += 2 * .pi }
+        return .segment(Int(angle / width) % Self.segmentCount)
+    }
+
+    /// 记一帧样本，返回是否被采用（正面没采满时只收正面；每段只收第一帧）
+    @discardableResult
+    public mutating func record(_ bin: Bin, raw: CGPoint, embedding: [Float], quality: Float) -> Bool {
+        switch bin {
+        case .center where !isCenterDone:
+            centerSamples.append((embedding, quality))
+            centerRaw.append(raw)
+            if isCenterDone {
+                let n = CGFloat(centerRaw.count)
+                baseline = CGPoint(x: centerRaw.map(\.x).reduce(0, +) / n, y: centerRaw.map(\.y).reduce(0, +) / n)
+            }
+            return true
+        case .segment(let i) where isCenterDone && requiredSegments > 0 && segmentSamples[i] == nil:
+            segmentSamples[i] = (embedding, quality)
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// 方向分组：屏幕右、上、左、下各占 3 段（镜像预览里的方向就是用户自己的方向）
+    public static let directionGroups: [(suffix: String, segments: Set<Int>)] = [
+        ("向右", [11, 0, 1]), ("抬头", [2, 3, 4]), ("向左", [5, 6, 7]), ("低头", [8, 9, 10]),
+    ]
+
+    /// 要保存的模板：正面一条，加上每个采到样本的方向一条（各自按画质加权平均）
+    public func templates(label: String) -> [(label: String, embedding: [Float], quality: Float)] {
+        var result: [(String, [Float], Float)] = []
+        if let center = Self.weightedMean(centerSamples) { result.append((label, center.0, center.1)) }
+        for group in Self.directionGroups {
+            let samples = group.segments.sorted().compactMap { segmentSamples[$0] }
+            if let mean = Self.weightedMean(samples) { result.append(("\(label)·\(group.suffix)", mean.0, mean.1)) }
+        }
+        return result
+    }
+
+    private static func weightedMean(_ samples: [(embedding: [Float], quality: Float)]) -> ([Float], Float)? {
+        guard let dim = samples.first?.embedding.count else { return nil }
+        var mean = [Float](repeating: 0, count: dim)
+        var weightSum: Float = 0
+        for s in samples {
+            let w = max(0.1, s.quality)
+            weightSum += w
+            for i in 0..<dim { mean[i] += s.embedding[i] * w }
+        }
+        return (mean.map { $0 / weightSum }, samples.map(\.quality).reduce(0, +) / Float(samples.count))
+    }
+}
+
+// ============================================================================
+// MARK: - 录入采样委托
 // ============================================================================
 
 private final class OwnerEnrollmentCollector: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private let aligner: FaceAligner
     private let embedder: FaceEmbedder
-    private let targetSamples: Int
-    private let onProgress: (Int, Int) -> Void
+    private let onProgress: (EnrollmentPoseCoverage) -> Void
     private let onFeedback: ((EnrollmentFrameFeedback) -> Void)?
-    private let onComplete: ([([Float], Float)]) -> Void
+    private let onComplete: (EnrollmentPoseCoverage) -> Void
 
-    private var collected: [([Float], Float)] = []
-    private var lastCaptureAt: TimeInterval = 0
+    /// 只在 enrollQueue 上读写（超时回调也排在同一队列）
+    private(set) var coverage: EnrollmentPoseCoverage
+    private var lastCenterCaptureAt: TimeInterval = 0
     private var lastFeedbackAt: TimeInterval = 0
     private var finished = false
+    /// 正面样本间隔：连拍几帧几乎一样，隔开一点才有信息量
+    private static let centerSpacing: TimeInterval = 0.3
+    private static let feedbackInterval: TimeInterval = 0.06
+    /// 转头时侧脸的抓拍质量天然偏低，门槛比正面低一些
+    private static let centerMinQuality: Float = 0.35
+    private static let ringMinQuality: Float = 0.25
 
     init(
         aligner: FaceAligner,
         embedder: FaceEmbedder,
-        targetSamples: Int,
-        onProgress: @escaping (Int, Int) -> Void,
+        coverage: EnrollmentPoseCoverage,
+        onProgress: @escaping (EnrollmentPoseCoverage) -> Void,
         onFeedback: ((EnrollmentFrameFeedback) -> Void)? = nil,
-        onComplete: @escaping ([([Float], Float)]) -> Void
+        onComplete: @escaping (EnrollmentPoseCoverage) -> Void
     ) {
         self.aligner = aligner
         self.embedder = embedder
-        self.targetSamples = max(1, targetSamples)
+        self.coverage = coverage
         self.onProgress = onProgress
         self.onFeedback = onFeedback
         self.onComplete = onComplete
@@ -121,86 +252,98 @@ private final class OwnerEnrollmentCollector: NSObject, AVCaptureVideoDataOutput
     ) {
         guard !finished else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        let shouldEmitUI = onFeedback != nil && (now - lastFeedbackAt) >= 0.08
-        let canCaptureSample = (now - lastCaptureAt) >= 0.35
-        guard shouldEmitUI || canCaptureSample else { return }
+        let shouldEmitUI = onFeedback != nil && (now - lastFeedbackAt) >= Self.feedbackInterval
         guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
         let faces = (try? aligner.detectFaces(in: pb)) ?? []
         let boxes = faces.map(\.topLeftBoundingBox)
+        var headOffset: CGPoint?
 
         func emit(quality: Float?, text: String, acceptable: Bool) {
-            guard let onFeedback else { return }
+            guard shouldEmitUI, let onFeedback else { return }
             lastFeedbackAt = now
             onFeedback(EnrollmentFrameFeedback(
                 faceBoxes: boxes,
                 faceCount: faces.count,
-                collectedSamples: collected.count,
-                targetSamples: targetSamples,
                 latestQuality: quality,
                 guidanceText: text,
-                isAcceptableFrame: acceptable
+                isAcceptableFrame: acceptable,
+                centerCollected: coverage.centerSamples.count,
+                centerTarget: coverage.centerTarget,
+                coveredSegments: coverage.coveredSegments,
+                requiredSegments: coverage.requiredSegments,
+                headOffset: headOffset
             ))
         }
 
-        if faces.isEmpty {
-            if shouldEmitUI { emit(quality: nil, text: "未检测到人脸，请正对镜头", acceptable: false) }
+        guard faces.count == 1, let face = faces.first else {
+            emit(quality: nil, text: faces.isEmpty ? "未检测到人脸，请正对镜头" : "检测到 \(faces.count) 张脸，请保持单人入镜",
+                 acceptable: false)
             return
         }
-        if faces.count > 1 {
-            if shouldEmitUI { emit(quality: nil, text: "检测到 \(faces.count) 张脸，请保持单人入镜", acceptable: false) }
-            return
-        }
-
-        let face = faces[0]
-        // 录入不传 detailFor，每张脸都有质量分
+        // 录入不传 detailFor，每张脸都有质量分与关键点
         let quality = face.captureQuality ?? 0
-        if face.widthRatio < 0.12 {
-            if shouldEmitUI { emit(quality: quality, text: "距离过远，请靠近摄像头", acceptable: false) }
+        guard face.widthRatio >= 0.12 else {
+            emit(quality: quality, text: "距离过远，请靠近摄像头", acceptable: false)
             return
         }
-        if let yaw = face.yaw, abs(yaw) > 0.50 {
-            if shouldEmitUI { emit(quality: quality, text: "请正对镜头，不要大幅侧头", acceptable: false) }
+        guard let landmarks = face.landmarks, let raw = EnrollmentPoseCoverage.rawNoseOffset(landmarks) else {
+            emit(quality: quality, text: "请正对镜头，确保双眼与嘴部清晰可见", acceptable: false)
             return
         }
-        if quality < 0.35 {
-            if shouldEmitUI {
-                let pct = Int((quality * 100).rounded())
-                emit(quality: quality, text: "画面清晰度偏低（\(pct)%），请保持稳定与光线充足", acceptable: false)
-            }
-            return
-        }
+        headOffset = coverage.screenOffset(raw: raw)
+        let bin = coverage.classify(raw: raw, yaw: face.yaw, pitch: face.pitch)
 
-        if !canCaptureSample {
-            if shouldEmitUI {
-                emit(quality: quality, text: "正在采样 \(collected.count)/\(targetSamples)，请保持正对镜头…", acceptable: true)
+        let ringPhase = coverage.isCenterDone
+        let wanted: Bool
+        switch bin {
+        case .center:
+            wanted = quality >= Self.centerMinQuality && now - lastCenterCaptureAt >= Self.centerSpacing
+        case .segment(let i):
+            wanted = quality >= Self.ringMinQuality && coverage.segmentSamples[i] == nil
+        case .notOnRing:
+            wanted = false
+        }
+        guard wanted else {
+            if !ringPhase {
+                let text: String
+                if bin == .notOnRing {
+                    text = "请正对镜头，看着画面中央"
+                } else if quality < Self.centerMinQuality {
+                    text = "画面清晰度偏低（\(Int((quality * 100).rounded()))%），请保持稳定与光线充足"
+                } else {
+                    text = "保持不动 \(coverage.centerSamples.count)/\(coverage.centerTarget)…"
+                }
+                emit(quality: quality, text: text, acceptable: bin == .center && quality >= Self.centerMinQuality)
+            } else {
+                emit(quality: quality, text: ringGuidance(), acceptable: true)
             }
             return
         }
 
         guard let aligned = aligner.alignFace(in: pb, face: face),
               let emb = try? embedder.extractEmbedding(from: aligned) else {
-            if shouldEmitUI {
-                emit(quality: quality, text: "请正对镜头，确保双眼与嘴部清晰可见", acceptable: false)
-            }
+            emit(quality: quality, text: "请正对镜头，确保双眼与嘴部清晰可见", acceptable: false)
             return
         }
+        guard coverage.record(bin, raw: raw, embedding: emb, quality: quality) else { return }
+        if bin == .center { lastCenterCaptureAt = now }
+        headOffset = coverage.screenOffset(raw: raw)
+        onProgress(coverage)
 
-        lastCaptureAt = now
-        collected.append((emb, quality))
-        onProgress(collected.count, targetSamples)
-        emit(
-            quality: quality,
-            text: collected.count >= targetSamples
-                ? "采样完成 \(collected.count)/\(targetSamples)"
-                : "正在采样 \(collected.count)/\(targetSamples)，请保持正对镜头…",
-            acceptable: true
-        )
-
-        if collected.count >= targetSamples {
+        if coverage.isComplete {
             finished = true
-            onComplete(collected)
+            emit(quality: quality, text: "录入完成", acceptable: true)
+            onComplete(coverage)
+        } else {
+            emit(quality: quality, text: coverage.isCenterDone ? ringGuidance() : "保持不动 \(coverage.centerSamples.count)/\(coverage.centerTarget)…",
+                 acceptable: true)
         }
+    }
+
+    private func ringGuidance() -> String {
+        let done = coverage.segmentSamples.count
+        return done == 0 ? "慢慢转动头部，让圆环一圈都亮起来" : "继续转动头部画圈 \(done)/\(coverage.requiredSegments)"
     }
 }
 
@@ -577,11 +720,15 @@ public final class VisionGuardAdapter: VisionGuardSource {
 
     // MARK: - 异步 5 帧主人面容录入与清除
 
-    /// 异步采集 `sampleCount` 帧清晰单一正面人脸，求质量加权均值并 L2 归一化写入 OwnerProfileStore（仅存向量）
+    /// 异步录入主人面容，只存特征向量。
+    /// poseSweep = false：采 `sampleCount` 帧正面，存一条模板。
+    /// poseSweep = true：先采 4 帧正面，再像 Face ID 一样转头画圈；正面存为 `label`，
+    /// 采到的每个方向另存一条「label·方向」备用模板，侧脸和低头抬头时也认得出
     public func enrollOwner(
         role: FaceTemplateRole = .primary,
         label: String = FaceTemplateRole.primary.defaultLabel,
         sampleCount: Int = 5,
+        poseSweep: Bool = false,
         timeoutSeconds: TimeInterval = 25.0,
         onSessionReady: ((AVCaptureSession, CGFloat) -> Void)? = nil,
         onFrameFeedback: ((EnrollmentFrameFeedback) -> Void)? = nil
@@ -625,10 +772,14 @@ public final class VisionGuardAdapter: VisionGuardSource {
             enrollingProgress = "正在采样 0/\(sampleCount)（请正对摄像头）…"
             onStatusUpdate?()
 
-            let samples = try await captureEnrollmentSamples(
+            let plan = poseSweep
+                ? EnrollmentPoseCoverage(centerTarget: Self.sweepCenterSamples, requiredSegments: Self.sweepRequiredSegments,
+                                         minimumSegmentsOnTimeout: Self.sweepMinimumSegments)
+                : EnrollmentPoseCoverage(centerTarget: sampleCount, requiredSegments: 0)
+            let coverage = try await captureEnrollmentSamples(
                 aligner: aligner,
                 embedder: emb,
-                targetSamples: sampleCount,
+                coverage: plan,
                 timeoutSeconds: timeoutSeconds,
                 onSessionReady: onSessionReady,
                 onFrameFeedback: onFrameFeedback
@@ -636,30 +787,24 @@ public final class VisionGuardAdapter: VisionGuardSource {
 
             // 采样刚好结束时用户关窗：不保存用户已放弃的模板
             try throwIfEnrollmentCancelled()
-            guard !samples.isEmpty else {
-                throw VisionGuardAdapterError.enrollmentTimeout(collected: 0, target: sampleCount)
+            let templates = coverage.templates(label: label)
+            guard let center = templates.first else {
+                throw VisionGuardAdapterError.enrollmentTimeout(collected: 0, target: plan.centerTarget)
             }
-
-            let dim = samples[0].0.count
-            var meanVec = [Float](repeating: 0, count: dim)
-            var weightSum: Float = 0
-            for (vec, q) in samples {
-                let w = max(0.1, q)
-                weightSum += w
-                for i in 0..<dim { meanVec[i] += vec[i] * w }
-            }
-            for i in 0..<dim { meanVec[i] /= weightSum }
-            let avgQuality = samples.map(\.1).reduce(0, +) / Float(samples.count)
-
+            let model = config.modelIdentifier ?? "w600k_mbf_v1"
+            // 正面先存：重录正面会清掉旧的正面与学习模板；方向模板同名替换，重录不会越积越多
             let saved = try profileStore.addTemplate(
-                embedding: meanVec,
-                role: role,
-                label: label,
-                captureQuality: avgQuality,
-                modelIdentifier: config.modelIdentifier ?? "w600k_mbf_v1"
+                embedding: center.embedding, role: role, label: center.label,
+                captureQuality: center.quality, modelIdentifier: model
             )
-            NSLog("VisionGuardAdapter: enrolled template '%@' (%@), total=%d",
-                  saved.label, saved.role.rawValue, profileStore.profile.templates.count)
+            for extra in templates.dropFirst() {
+                try profileStore.addTemplate(
+                    embedding: extra.embedding, role: .alternate, label: extra.label,
+                    captureQuality: extra.quality, modelIdentifier: model
+                )
+            }
+            NSLog("VisionGuardAdapter: enrolled '%@' (%@) + %d pose templates, total=%d",
+                  saved.label, saved.role.rawValue, templates.count - 1, profileStore.profile.templates.count)
             return .success(saved)
         } catch {
             if case VisionGuardAdapterError.enrollmentCancelled = error {
@@ -852,14 +997,19 @@ public final class VisionGuardAdapter: VisionGuardSource {
         }
     }
 
+    /// 转头录入：正面几帧、圆环至少几段；超时时圆环有这么多段也保存
+    private static let sweepCenterSamples = 4
+    private static let sweepRequiredSegments = 8
+    private static let sweepMinimumSegments = 4
+
     private func captureEnrollmentSamples(
         aligner: FaceAligner,
         embedder: FaceEmbedder,
-        targetSamples: Int,
+        coverage plan: EnrollmentPoseCoverage,
         timeoutSeconds: TimeInterval,
         onSessionReady: ((AVCaptureSession, CGFloat) -> Void)? = nil,
         onFrameFeedback: ((EnrollmentFrameFeedback) -> Void)? = nil
-    ) async throws -> [([Float], Float)] {
+    ) async throws -> EnrollmentPoseCoverage {
         try await withCheckedThrowingContinuation { cont in
             let enrollQueue = DispatchQueue(label: "dev.local.lockcurtain.enroll", qos: .userInitiated)
             cameraLifecycleQueue.async { [weak self] in
@@ -894,11 +1044,10 @@ public final class VisionGuardAdapter: VisionGuardSource {
 
                 let finishLock = NSLock()
                 var completed = false
-                var collectedCount = 0
                 var timeoutWork: DispatchWorkItem?
                 var retainedDelegate: OwnerEnrollmentCollector?
 
-                func finish(_ result: Result<[([Float], Float)], Error>) {
+                func finish(_ result: Result<EnrollmentPoseCoverage, Error>) {
                     finishLock.lock()
                     if completed {
                         finishLock.unlock()
@@ -921,13 +1070,13 @@ public final class VisionGuardAdapter: VisionGuardSource {
                 let delegate = OwnerEnrollmentCollector(
                     aligner: aligner,
                     embedder: embedder,
-                    targetSamples: targetSamples,
-                    onProgress: { current, total in
-                        finishLock.lock()
-                        collectedCount = current
-                        finishLock.unlock()
+                    coverage: plan,
+                    onProgress: { coverage in
+                        let text = coverage.isCenterDone && coverage.requiredSegments > 0
+                            ? "正在转头采样 \(coverage.segmentSamples.count)/\(coverage.requiredSegments)…"
+                            : "正在采样正面 \(coverage.centerSamples.count)/\(coverage.centerTarget)（保持正对摄像头）…"
                         Task { @MainActor [weak self] in
-                            self?.enrollingProgress = "正在采样 \(current)/\(total)（保持正对摄像头）…"
+                            self?.enrollingProgress = text
                             self?.onStatusUpdate?()
                         }
                     },
@@ -936,8 +1085,8 @@ public final class VisionGuardAdapter: VisionGuardSource {
                             onFrameFeedback?(feedback)
                         }
                     },
-                    onComplete: { samples in
-                        finish(.success(samples))
+                    onComplete: { coverage in
+                        finish(.success(coverage))
                     }
                 )
                 retainedDelegate = delegate
@@ -972,11 +1121,16 @@ public final class VisionGuardAdapter: VisionGuardSource {
                     onSessionReady?(session, aspect)
                 }
 
+                // 和采样委托同在 enrollQueue 上，可以直接读它的进度：转不到的方向不强求
                 let timer = DispatchWorkItem {
-                    finishLock.lock()
-                    let got = collectedCount
-                    finishLock.unlock()
-                    finish(.failure(VisionGuardAdapterError.enrollmentTimeout(collected: got, target: targetSamples)))
+                    guard let coverage = retainedDelegate?.coverage else { return }
+                    if coverage.isAcceptableOnTimeout {
+                        finish(.success(coverage))
+                    } else {
+                        finish(.failure(VisionGuardAdapterError.enrollmentTimeout(
+                            collected: coverage.centerSamples.count + coverage.segmentSamples.count,
+                            target: coverage.centerTarget + coverage.requiredSegments)))
+                    }
                 }
                 finishLock.lock()
                 timeoutWork = timer
