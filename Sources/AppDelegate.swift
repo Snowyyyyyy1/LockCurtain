@@ -164,6 +164,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.updateStatusIcon()
                 self?.debugMonitor.refreshIfOpen()
             }
+            // 遮罩上的机械眼、魔瞳盯镜头前的人：只借用防偷窥已经开着的摄像头，不为它另开
+            visionGuard.onFrame = { [weak self] diag in
+                if FaceGaze.shared.update(faces: diag.faces.map(\.boundingBox)) { self?.overlay.wakeArt() }
+            }
             visionGuard.watchSystemLifecycle()
             overlay.preparePeekingPool()
             // 已经配过对的手机要能随时找回来，所以这时就开始找它（第一次配对才弹蓝牙权限）

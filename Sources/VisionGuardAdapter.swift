@@ -392,6 +392,8 @@ public final class VisionGuardAdapter: VisionGuardSource {
 
     /// 运行态或录入态变化回调（便于菜单栏刷新）
     public var onStatusUpdate: (() -> Void)?
+    /// 每帧诊断订阅：AppDelegate 拿人脸位置给遮罩上的眼睛盯人（FaceGaze）
+    public var onFrame: ((VisionFrameDiagnostics) -> Void)?
     /// 调试小窗每帧诊断订阅（关闭调试小窗时为 nil，零额外开销）
     public var onDebugDiagnostics: ((VisionFrameDiagnostics) -> Void)?
 
@@ -962,6 +964,7 @@ public final class VisionGuardAdapter: VisionGuardSource {
             Task { @MainActor [weak self] in
                 guard let self, self.isCameraRunning else { return }
                 self.latestDiagnostics = diag
+                self.onFrame?(diag)
                 self.onDebugDiagnostics?(diag)
             }
         }

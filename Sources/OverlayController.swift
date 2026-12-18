@@ -482,6 +482,11 @@ final class OverlayController: AntiPeepOverlaySink {
         return s
     }
 
+    /// 镜头前有人（AppDelegate 收到视觉防偷窥的帧）：叫醒停帧的图案，好让眼睛盯人。有人就不降帧
+    func wakeArt() {
+        artActivity.wake()
+    }
+
     private func installExitMonitors() {
         guard !inputFilter.isRunning else { return }
 

@@ -3,6 +3,7 @@
 // 动画图案都是「时间 t → 一帧」的纯函数，用 TimelineView + Canvas 实时画；
 // 同一个 t 永远画出同一帧，Tools/EyePreview.swift 靠这一点离线出预览。
 // 两只眼还会盯光标，多一个参数 MechEye.Stare，记着光标什么时候动过、眼球最近一跳的起止点。
+// 视觉防偷窥的摄像头开着时，光标没在动就盯镜头前离得最近的人（FaceGaze）。
 // 不动的层（外壳、表盘、墙板、锁身、纸）带每帧都要算的阴影和模糊：ArtLayerCache 按尺寸画成位图，
 // 每帧贴图、只画动的部分。不传缓存层时（Tools/EyePreview）照旧逐层现画，结果一样。
 // 遮罩上的图案在这块屏被调到 0 亮度时整个停住；遮罩上（看效果除外）光标 30 秒没动降到每秒 8 帧、2 分钟停帧，一动马上回到 30 帧。
@@ -190,6 +191,40 @@ final class CurtainActivity: ObservableObject {
     }
 }
 
+/// 镜头前离得最近的那个人，换算成屏幕上的一点，给机械眼、魔瞳盯人用。
+/// 视觉防偷窥的摄像头开着时，AppDelegate 每处理一帧更新一次（2.5–9 帧/秒）；这里不开摄像头，
+/// 摄像头没开就一直是 nil，眼睛照旧只跟光标。只在主线程读写
+final class FaceGaze {
+    static let shared = FaceGaze()
+    /// 这么久没新帧就当没人：摄像头最慢 0.4 秒一帧，停了（锁屏、睡眠、关防偷窥）也就不再更新
+    static let stale = 1.2
+
+    private var point: CGPoint?
+    private var at = -Double.infinity
+
+    /// faces 是摄像头原始画面里的人脸框（Vision 归一化坐标，原点左下，没镜像）。返回镜头前有没有人
+    @discardableResult
+    func update(faces: [CGRect], t: Double = Date.timeIntervalSinceReferenceDate) -> Bool {
+        at = t
+        // 脸框最大 = 离得最近
+        guard let face = faces.max(by: { $0.width * $0.height < $1.width * $1.height }),
+              let f = Self.cameraScreen?.frame else { point = nil; return false }
+        // 摄像头在这块屏上沿正中；画面没镜像，人在画面左边其实站在屏幕右边
+        point = CGPoint(x: f.minX + (1 - face.midX) * f.width, y: f.minY + face.midY * f.height)
+        return true
+    }
+
+    func current(_ t: Double) -> CGPoint? { t - at < Self.stale ? point : nil }
+
+    /// 摄像头所在的屏：内建屏；合盖接外接屏时没有内建屏，用主屏
+    private static var cameraScreen: NSScreen? {
+        NSScreen.screens.first {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)
+                .map { CGDisplayIsBuiltin($0.uint32Value) != 0 } ?? false
+        } ?? NSScreen.main
+    }
+}
+
 /// 光标最后一次动的时刻。在 Canvas 里每帧更新，引用类型，改它不触发重画
 private final class CursorIdle {
     private var cursor: CGPoint?
@@ -220,7 +255,7 @@ struct CurtainArtView: View {
     /// 遮罩上（离开模式、锁屏模式，看效果除外）：光标 30 秒没动降到每秒 8 帧，2 分钟停到 0 帧。
     /// 锁屏模式真人一动遮罩就撤，用不着唤醒；以前只在离开模式降帧，锁屏挂一夜也一直 30 帧
     var idleThrottle = false
-    /// 真人鼠标移动时由 OverlayController 唤醒已停帧的图案
+    /// 真人鼠标移动、镜头前有人时由 OverlayController 唤醒已停帧的图案
     var activity: CurtainActivity? = nil
     @State private var stare = MechEye.Stare()
     @State private var idle = CursorIdle()
@@ -241,7 +276,9 @@ struct CurtainArtView: View {
                         let layers = ArtLayerCache.layers(art, size: size, scale: displayScale)
                         // 遮罩吞掉鼠标移动，但光标照样动（系统画的），每帧读一次光标位置就够，不用新权限
                         let cursor = NSEvent.mouseLocation
-                        if !paused, art.stares, let center { stare.feed(t, cursor: cursor, eye: center) }
+                        if !paused, art.stares, let center {
+                            stare.feed(t, cursor: cursor, face: FaceGaze.shared.current(t), eye: center)
+                        }
                         if !paused, idleThrottle { throttle(t, cursor: cursor) }
                         draw(&g, size, paused ? art.stillTime(t) : t, paused ? nil : stare, layers)
                     }

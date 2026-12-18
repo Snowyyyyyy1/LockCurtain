@@ -4,7 +4,8 @@
 // （橙红虹膜 + 8 片光圈叶片 + 红色指示灯）→ 玻璃罩高光。
 // 整只眼是时间 t（和盯光标的状态 Stare）的纯函数，由 CurtainArtView 按帧调用 draw。
 // 动作都是「机械」的：齿圈一格一格跳、眼球快速转到新位置再带一点过冲停住、
-// 光圈跟着重新对焦，偶尔整个合上再打开（眨眼）。有人动鼠标时转过去盯着光标。
+// 光圈跟着重新对焦，偶尔整个合上再打开（眨眼）。有人动鼠标时转过去盯着光标；
+// 光标没在动、镜头前有人（视觉防偷窥的摄像头开着时）就盯着那个人。
 
 import SwiftUI
 
@@ -71,26 +72,31 @@ enum MechEye {
     // MARK: - 盯光标
 
     /// 有人动鼠标时，眼球转过去盯着光标：光圈收小、指示灯常亮、不眨眼；光标停下 hold 秒后回去东张西望。
-    /// 遮罩每帧把光标位置喂进来（Tools/EyePreview 喂一条假轨迹）。这里只记几个时刻和注视点，
+    /// 光标停下 hold 秒后，镜头前有人（face 不为 nil）就改盯那个人，人走了再等 hold 秒回去东张西望。
+    /// 遮罩每帧把光标位置和人脸点喂进来（Tools/EyePreview 喂一条假轨迹）。这里只记几个时刻和注视点，
     /// 所以 pose(t, stare) 仍然只由参数决定
     final class Stare {
         static let hold = 3.0       // 光标停下多久后回去东张西望
         static let step = 0.15      // 两跳之间至少隔这么久：光标一直在动时，眼球一小跳一小跳地跟
 
         private(set) var since = -Double.infinity      // 这一轮开始盯的时刻
-        private(set) var lastMove = -Double.infinity   // 光标最后一次动的时刻
+        private(set) var lastMove = -Double.infinity   // 最后一次有东西可盯的时刻（光标动过，或者看见人）
+        private var lastCursorMove = -Double.infinity
         private(set) var hop = (t: -Double.infinity, from: CGPoint.zero, to: CGPoint.zero)   // 最近一跳
         private var cursor: CGPoint?
 
-        /// cursor 和 eye 都是屏幕坐标（原点在左下，单位 pt），eye 是图案中心
-        func feed(_ t: Double, cursor c: CGPoint, eye: CGPoint) {
+        /// cursor、face 和 eye 都是屏幕坐标（原点在左下，单位 pt），eye 是图案中心；face 是镜头前那个人（见 FaceGaze）
+        func feed(_ t: Double, cursor c: CGPoint, face: CGPoint? = nil, eye: CGPoint) {
             let now = MechEye.look(t, self)            // 先记下这一刻的注视点，新的一跳从这里出发
             let was = t - lastMove < Self.hold
-            if let last = cursor, hypot(c.x - last.x, c.y - last.y) > 0.5 { lastMove = t }
+            if let last = cursor, hypot(c.x - last.x, c.y - last.y) > 0.5 { lastCursorMove = t; lastMove = t }
             cursor = c                                  // 第一帧只记位置：遮罩刚盖上时不算有人动
-            guard t - lastMove < Self.hold else { return }
+            let target: CGPoint
+            if t - lastCursorMove < Self.hold { target = c }       // 光标优先：动过的 hold 秒内一直看光标
+            else if let face { target = face; lastMove = t }
+            else { return }
             if !was { since = t }
-            let to = Self.aim(c, eye)
+            let to = Self.aim(target, eye)
             if !was || (hypot(to.x - hop.to.x, to.y - hop.to.y) > 1 && t - hop.t > Self.step) {
                 hop = (t, now, to)
             }
