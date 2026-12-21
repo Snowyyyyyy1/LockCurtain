@@ -1,13 +1,32 @@
 // SettingsWindow.swift —— 设置窗口（AppKit 窗口 + SwiftUI 内容）
 //
+// [INPUT]: 依赖 AppKit、AVFoundation、Combine、ServiceManagement、SwiftUI、Preferences、
+//          CurtainArt、CurtainBackground、RuleStore、PhonePairing、KeepAwake、AntiPeepTypes、StartGuide
+// [OUTPUT]: 导出 AppActions、AntiPeepSettingsActions、SettingsNavigation、SettingsWindowController、Pane、SettingsView、PhonePane
+// [POS]: 应用完整设置界面；侧栏含通用/手机/离开模式/视觉防偷窥/保持唤醒/规则/远程控制/权限；窗口关闭时拆掉视图停刷
+// [PROTOCOL]: Update this header on change, then check GEMINI.md
+//
 // App 生命周期仍是 AppKit（main.swift + AppDelegate），设置界面用 SwiftUI 写，
 // 放进 NSHostingController。开关直接用 @AppStorage 读写 UserDefaults，
 // Dock / 菜单栏图标由 AppDelegate 监听 UserDefaults 变化后应用。
 
 import AppKit
+import AVFoundation
 import Combine
 import ServiceManagement
 import SwiftUI
+
+/// 设置页「视觉防偷窥」需要调用的 App 动作
+struct AntiPeepSettingsActions {
+    var snapshot: () -> AntiPeepPanelSnapshot
+    var toggleGuard: (Bool) -> Void
+    var togglePause: () -> Void
+    var enrollPrimary: () -> Void
+    var enrollAlternate: () -> Void
+    var resetLearned: () -> Void
+    var clearTemplates: () -> Void
+    var toggleDebugMonitor: () -> Void
+}
 
 /// 设置界面需要调用的 App 动作
 struct AppActions {
@@ -37,13 +56,16 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
     private let store: RuleStore
     private let actions: AppActions
+    private let antiPeepActions: AntiPeepSettingsActions
     private let pairing: PhonePairing
     private let keepAwake: KeepAwake
     let nav = SettingsNavigation()
 
-    init(store: RuleStore, actions: AppActions, pairing: PhonePairing, keepAwake: KeepAwake) {
+    init(store: RuleStore, actions: AppActions, antiPeepActions: AntiPeepSettingsActions,
+         pairing: PhonePairing, keepAwake: KeepAwake) {
         self.store = store
         self.actions = actions
+        self.antiPeepActions = antiPeepActions
         self.pairing = pairing
         self.keepAwake = keepAwake
     }
@@ -80,8 +102,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     private func makeContent() -> NSViewController {
-        let host = NSHostingController(rootView: SettingsView(store: store, actions: actions, pairing: pairing,
-                                                              keepAwake: keepAwake, nav: nav))
+        let host = NSHostingController(rootView: SettingsView(store: store, actions: actions,
+                                                              antiPeepActions: antiPeepActions,
+                                                              pairing: pairing, keepAwake: keepAwake, nav: nav))
         // 默认会按每页内容的理想尺寸缩放窗口，切换页面时窗口跟着跳；只取最小尺寸，大小交给用户
         host.sizingOptions = [.minSize]
         return host
@@ -104,15 +127,16 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
 // MARK: - 根视图
 
-/// 侧栏顺序（A1，两端一致）：通用 / 手机 / 离开模式 / 保持唤醒 / 规则 / 远程控制 / 权限
+/// 侧栏顺序：通用 / 手机 / 离开模式 / 视觉防偷窥 / 保持唤醒 / 规则 / 远程控制 / 权限
 enum Pane: String, CaseIterable, Identifiable {
-    case general, phone, away, keepAwake, rules, remote, permissions
+    case general, phone, away, antiPeep, keepAwake, rules, remote, permissions
     var id: Self { self }
     var title: String {
         switch self {
         case .general: "通用"
         case .phone: "手机"
         case .away: "离开模式"
+        case .antiPeep: "视觉防偷窥"
         case .keepAwake: "保持唤醒"
         case .rules: "规则"
         case .remote: "远程控制"
@@ -124,6 +148,7 @@ enum Pane: String, CaseIterable, Identifiable {
         case .general: "gearshape"
         case .phone: "iphone"
         case .away: "figure.walk.departure"
+        case .antiPeep: "eye"
         case .keepAwake: "cup.and.saucer"
         case .rules: "list.bullet.rectangle"
         case .remote: "network"
@@ -135,6 +160,7 @@ enum Pane: String, CaseIterable, Identifiable {
 struct SettingsView: View {
     @ObservedObject var store: RuleStore
     let actions: AppActions
+    let antiPeepActions: AntiPeepSettingsActions
     @ObservedObject var pairing: PhonePairing
     @ObservedObject var keepAwake: KeepAwake
     @ObservedObject var nav: SettingsNavigation
@@ -150,7 +176,8 @@ struct SettingsView: View {
                 switch nav.pane ?? .general {
                 case .general: GeneralPane(actions: actions)
                 case .phone: PhonePane(pairing: pairing, openPairing: actions.openPairing)
-                case .away: AwayPane(actions: actions)
+                case .away: AwayPane(actions: actions, antiPeepActions: antiPeepActions)
+                case .antiPeep: AntiPeepPane(actions: antiPeepActions)
                 case .keepAwake: KeepAwakePane(keepAwake: keepAwake, nav: nav)
                 case .rules: RulesPane(store: store)
                 case .remote: RemotePane()
@@ -341,15 +368,15 @@ private struct GeneralPane: View {
     }
 }
 
-/// 图案缩略图：深色底上画一份，选中的那个在动
-/// 设置页顶上的幕布小样（16:10）：选中的背景、图案、标题和提示，按幕布上的位置和字号排，
-/// 整体按一块 800×500 点的屏缩小。图案停在一帧（下面选中的图案格子在动）
+/// 设置页顶上的幕布小样（16:10）：实时渲染选中的背景、图案、标题和提示；
+/// 机械眼与魔瞳直接跟随窗口内的鼠标指针转动，下方瓷砖保持静态以控制功耗。
 private struct CurtainMiniPreview: View {
     let background: CurtainBackground
     let thumbnail: CGImage?
     let art: CurtainArt
     let title: String
     let subtitle: String
+    @State private var artScreenCenter: CGPoint?
 
     private static let screen = CGSize(width: 800, height: 500)
 
@@ -363,8 +390,9 @@ private struct CurtainMiniPreview: View {
                 }
                 Color.black.opacity(background.dim)
                 if art != .none {
-                    CurtainArtView(art: art, animated: false)
+                    CurtainArtView(art: art, animated: true, center: artScreenCenter)
                         .frame(width: art.size, height: art.size)
+                        .background(ScreenCenterProbe(center: $artScreenCenter))
                         .position(x: Self.screen.width / 2, y: Self.screen.height / 2 + art.offsetY)
                 }
                 // 和 OverlayController.buildText 一样：顶边在屏幕中线下 10 点，最宽 480 点
@@ -384,6 +412,11 @@ private struct CurtainMiniPreview: View {
         .aspectRatio(16 / 10, contentMode: .fit)
         .frame(maxWidth: 420)
         .clipShape(RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
         .frame(maxWidth: .infinity)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("幕布预览：\(background.title)背景，\(art.title)")
@@ -398,10 +431,75 @@ private struct CurtainMiniPreview: View {
     }
 }
 
+/// 探测视图中心在屏幕坐标系中的位置，供设置页实时小样中的机械眼/魔瞳追踪光标
+private struct ScreenCenterProbe: NSViewRepresentable {
+    @Binding var center: CGPoint?
+
+    func makeNSView(context: Context) -> ProbeNSView {
+        let v = ProbeNSView()
+        v.onCenterChange = { pt in
+            DispatchQueue.main.async {
+                if self.center != pt { self.center = pt }
+            }
+        }
+        return v
+    }
+
+    func updateNSView(_ nsView: ProbeNSView, context: Context) {
+        nsView.reportCenter()
+    }
+
+    final class ProbeNSView: NSView {
+        var onCenterChange: ((CGPoint) -> Void)?
+        private var moveObs: NSObjectProtocol?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let moveObs { NotificationCenter.default.removeObserver(moveObs) }
+            moveObs = nil
+            if let win = window {
+                moveObs = NotificationCenter.default.addObserver(
+                    forName: NSWindow.didMoveNotification, object: win, queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.reportCenter() }
+                }
+            }
+            reportCenter()
+        }
+
+        override func layout() {
+            super.layout()
+            reportCenter()
+        }
+
+        deinit {
+            if let moveObs { NotificationCenter.default.removeObserver(moveObs) }
+        }
+
+        func reportCenter() {
+            guard let window else { return }
+            let mid = NSPoint(x: bounds.midX, y: bounds.midY)
+            let inWindow = convert(mid, to: nil)
+            let inScreen = window.convertPoint(toScreen: inWindow)
+            onCenterChange?(inScreen)
+        }
+    }
+}
+
+/// 瓷砖按压微缩反馈（0.97，150ms ease-out）
+private struct TilePressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.96 : 1)
+            .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
+    }
+}
+
 private struct ArtTile: View {
     let art: CurtainArt
     let selected: Bool
     let action: () -> Void
+    @State private var hovered = false
 
     var body: some View {
         Button(action: action) {
@@ -411,19 +509,29 @@ private struct ArtTile: View {
                     if art == .none {
                         Image(systemName: "circle.slash").font(.title2).foregroundStyle(.white.opacity(0.45))
                     } else {
-                        CurtainArtView(art: art, animated: selected)
+                        CurtainArtView(art: art, animated: false)
                             .frame(width: art.size, height: art.size)
                             .scaleEffect(76 / art.size)
                             .frame(width: 76, height: 76)
                     }
                 }
                 .frame(width: 96, height: 96)
-                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(selected ? Color.accentColor : .clear, lineWidth: 2.5))
-                Text(art.title).font(.caption)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10)
+                        .strokeBorder(selected ? Color.accentColor : (hovered ? Color.primary.opacity(0.25) : .clear),
+                                      lineWidth: selected ? 2.5 : 1.5)
+                )
+                .scaleEffect(hovered && !selected ? 1.02 : 1)
+                .animation(.easeOut(duration: 0.16), value: hovered)
+                .animation(.easeOut(duration: 0.16), value: selected)
+                Text(art.title)
+                    .font(.caption)
+                    .foregroundStyle(selected ? .primary : .secondary)
             }
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TilePressStyle())
+        .onHover { hovered = $0 }
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
@@ -434,6 +542,7 @@ private struct BackgroundTile: View {
     let thumbnail: CGImage?
     let selected: Bool
     let action: () -> Void
+    @State private var hovered = false
 
     var body: some View {
         Button(action: action) {
@@ -449,12 +558,22 @@ private struct BackgroundTile: View {
                 }
                 .frame(width: 96, height: 60)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(selected ? Color.accentColor : .clear, lineWidth: 2.5))
-                Text(background.title).font(.caption)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .strokeBorder(selected ? Color.accentColor : (hovered ? Color.primary.opacity(0.25) : .clear),
+                                      lineWidth: selected ? 2.5 : 1.5)
+                )
+                .scaleEffect(hovered && !selected ? 1.02 : 1)
+                .animation(.easeOut(duration: 0.16), value: hovered)
+                .animation(.easeOut(duration: 0.16), value: selected)
+                Text(background.title)
+                    .font(.caption)
+                    .foregroundStyle(selected ? .primary : .secondary)
             }
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TilePressStyle())
+        .onHover { hovered = $0 }
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
@@ -536,57 +655,244 @@ private struct HotKeyRecorder: View {
     }
 }
 
+/// 「离开自动盖上」与「回来自动撤下」复用区块（独立于防偷窥提示/模糊；离开模式页与视觉防偷窥页共用）
+private struct OwnerPresenceCurtainSection: View {
+    let header: String
+    let hasTemplates: Bool
+    let isEnrolling: Bool
+    let onEnroll: () -> Void
+    /// 0 = 关
+    @AppStorage(PrefKey.awayWhenOwnerLeft) private var ownerLeftSeconds = 0
+    @AppStorage(PrefKey.liftAwayWhenOwnerReturned) private var liftOnOwnerReturn = false
+
+    var body: some View {
+        Section {
+            Toggle("看不到你时自动盖上幕布", isOn: Binding(
+                get: { ownerLeftSeconds > 0 },
+                set: { ownerLeftSeconds = $0 ? Prefs.awayWhenOwnerLeftChoices[0] : 0 }))
+            if ownerLeftSeconds > 0 {
+                Picker("离开多久后", selection: $ownerLeftSeconds) {
+                    ForEach(Prefs.awayWhenOwnerLeftChoices.sorted(), id: \.self) { s in
+                        Text(s < 60 ? "\(s) 秒" : "\(s / 60) 分钟").tag(s)
+                    }
+                }
+            }
+            Toggle("检测到你回来时自动撤下幕布", isOn: $liftOnOwnerReturn)
+            if !hasTemplates && (ownerLeftSeconds > 0 || liftOnOwnerReturn) {
+                LabeledContent {
+                    Button("录入主人面容", action: onEnroll)
+                        .buttonStyle(.borderedProminent)
+                        .disabled(isEnrolling)
+                } label: {
+                    Label("尚未录入主人面容", systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text("录入后即可独立生效，无需开启防偷窥提示")
+                }
+            }
+        } header: {
+            Text(header)
+        } footer: {
+            Text("独立于防偷窥提示/模糊，只需录入主人面容即可单独开启。开启「看不到你时自动盖上」会使用前置镜头监测在场状态；仅开「回来时自动撤下」平时不开摄像头，只在盖上离开幕布后按需启用（手动在屏幕前盖上后，需先离开镜头约 3 秒才会生效）。基于 2D 镜头识别，若需更严防冒充请关闭自动撤下。")
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
 private struct AwayPane: View {
     let actions: AppActions
+    let antiPeepActions: AntiPeepSettingsActions
     @AppStorage(PrefKey.awayKeepDisplayOn) private var keepDisplayOn = true
     @AppStorage(PrefKey.awayDimBrightness) private var dimBrightness = false
     @AppStorage(PrefKey.awayUnlock) private var unlock = AwayUnlock.lockScreen
-    /// 0 = 关
-    @AppStorage(PrefKey.awayWhenOwnerLeft) private var ownerLeftSeconds = 0
 
     var body: some View {
-        Form {
-            Section {
-                Toggle("看不到你时自动盖上幕布", isOn: Binding(
-                    get: { ownerLeftSeconds > 0 },
-                    set: { ownerLeftSeconds = $0 ? Prefs.awayWhenOwnerLeftChoices[0] : 0 }))
-                if ownerLeftSeconds > 0 {
-                    Picker("离开多久后", selection: $ownerLeftSeconds) {
-                        ForEach(Prefs.awayWhenOwnerLeftChoices.sorted(), id: \.self) { s in
-                            Text(s < 60 ? "\(s) 秒" : "\(s / 60) 分钟").tag(s)
+        TimelineView(.periodic(from: .now, by: 1)) { _ in
+            let snap = antiPeepActions.snapshot()
+            Form {
+                OwnerPresenceCurtainSection(
+                    header: "自动盖上与撤下",
+                    hasTemplates: snap.hasTemplates,
+                    isEnrolling: snap.isEnrolling,
+                    onEnroll: antiPeepActions.enrollPrimary
+                )
+                Section {
+                    Toggle("屏幕常亮", isOn: $keepDisplayOn)
+                    Toggle("亮度调到最低", isOn: $dimBrightness)
+                } header: {
+                    Text("防休眠")
+                } footer: {
+                    Text("关掉「屏幕常亮」后只阻止系统休眠，屏幕可以熄灭；如果系统设置了熄屏后立即要求密码，会话会被锁上。亮度调到最低时，内置屏调到最暗，外接屏变全黑，撤下幕布时恢复。设置在下次进入离开模式时生效。")
+                        .foregroundStyle(.secondary)
+                }
+                Section {
+                    Picker("回来时", selection: $unlock) {
+                        Text("先锁屏，再撤下幕布").tag(AwayUnlock.lockScreen)
+                        Text("验证 Mac 密码或触控 ID，通过后撤下幕布").tag(AwayUnlock.systemAuth)
+                    }
+                    Button("盖上幕布", action: actions.enterAway)
+                    HotKeyRecorder(actions: actions)
+                } header: {
+                    Text("离开模式")
+                } footer: {
+                    Text("幕布盖着的时候，你的按键、点击、滚动、鼠标移动和触控板手势都会被吞掉，不会传给下层的 app；agent 的合成输入照常穿透。选「验证」时，按一下键盘或点一下，幕布下方出现解锁面板，像锁屏一样输密码或用触控 ID；密码由系统在本机核对，LockCurtain 只拿到通过与否，不保存。通过就直接撤下幕布，连错 3 次改成先锁屏再撤；Esc 或 60 秒没操作只收起面板，幕布留着。设置在下次进入离开模式时生效。")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .formStyle(.grouped)
+        }
+    }
+}
+
+// MARK: - 视觉防偷窥
+
+private struct AntiPeepPane: View {
+    let actions: AntiPeepSettingsActions
+    @AppStorage(PrefKey.antiPeepResponse) private var response = AntiPeepResponseStyle.blur
+    @State private var tick = 0
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { _ in
+            let _ = tick
+            let snap = actions.snapshot()
+            Form {
+                Section {
+                    Toggle("开启防偷窥保护", isOn: Binding(
+                        get: { snap.isPeepShieldEnabled },
+                        set: { on in
+                            actions.toggleGuard(on)
+                            tick &+= 1
+                        }
+                    ))
+                    .disabled(snap.isEnrolling)
+
+                    if snap.isPeepShieldEnabled || snap.isPaused {
+                        LabeledContent {
+                            Button(snap.isPaused ? "恢复防窥" : "暂停 15 分钟") {
+                                actions.togglePause()
+                                tick &+= 1
+                            }
+                        } label: {
+                            Text("当前状态")
+                            Text(stateLabel(for: snap))
                         }
                     }
+                } header: {
+                    Text("防偷窥提示与遮挡")
+                } footer: {
+                    Text("仅控制发现旁人看屏时的模糊/调暗/提醒，与下方的「离开自动盖上 / 回来自动撤下」互不依赖。所有识别均在本地完成，锁屏或休眠时自动停机。")
+                        .foregroundStyle(.secondary)
                 }
-            } header: {
-                Text("自动进入")
-            } footer: {
-                Text("需要开着视觉防偷窥：摄像头连续这么久没看到你，就进入离开模式。你回来、被认出之后才会重新计时。低头看手机、脸转开太久也会被当成离开。")
-                    .foregroundStyle(.secondary)
-            }
-            Section {
-                Toggle("屏幕常亮", isOn: $keepDisplayOn)
-                Toggle("亮度调到最低", isOn: $dimBrightness)
-            } header: {
-                Text("防休眠")
-            } footer: {
-                Text("关掉「屏幕常亮」后只阻止系统休眠，屏幕可以熄灭；如果系统设置了熄屏后立即要求密码，会话会被锁上。亮度调到最低时，内置屏调到最暗，外接屏变全黑，撤下幕布时恢复。设置在下次进入离开模式时生效。")
-                    .foregroundStyle(.secondary)
-            }
-            Section {
-                Picker("回来时", selection: $unlock) {
-                    Text("先锁屏，再撤下幕布").tag(AwayUnlock.lockScreen)
-                    Text("验证 Mac 密码或触控 ID，通过后撤下幕布").tag(AwayUnlock.systemAuth)
+
+                Section {
+                    Picker("发现旁人时", selection: $response) {
+                        ForEach(AntiPeepResponseStyle.allCases, id: \.self) { style in
+                            Text(style.localizedLabel).tag(style)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                } header: {
+                    Text("保护方式")
+                } footer: {
+                    Text(responseFooter)
+                        .foregroundStyle(.secondary)
                 }
-                Button("盖上幕布", action: actions.enterAway)
-                HotKeyRecorder(actions: actions)
-            } header: {
-                Text("离开模式")
-            } footer: {
-                Text("幕布盖着的时候，你的按键、点击、滚动、鼠标移动和触控板手势都会被吞掉，不会传给下层的 app；agent 的合成输入照常穿透。选「验证」时，按一下键盘或点一下，幕布下方出现解锁面板，像锁屏一样输密码或用触控 ID；密码由系统在本机核对，LockCurtain 只拿到通过与否，不保存。通过就直接撤下幕布，连错 3 次改成先锁屏再撤；Esc 或 60 秒没操作只收起面板，幕布留着。设置在下次进入离开模式时生效。")
-                    .foregroundStyle(.secondary)
+
+                OwnerPresenceCurtainSection(
+                    header: "离开模式自动盖上与撤下",
+                    hasTemplates: snap.hasTemplates,
+                    isEnrolling: snap.isEnrolling,
+                    onEnroll: actions.enrollPrimary
+                )
+
+                Section {
+                    LabeledContent("已录入模板", value: snap.hasTemplates ? "\(snap.templateCount) 条" : "未录入")
+                    if snap.learnedUpdateCount > 0 {
+                        LabeledContent("自动学习", value: "已自适应 \(snap.learnedUpdateCount) 次")
+                    }
+                    HStack(spacing: 8) {
+                        Button(snap.hasTemplates ? "重录正面" : "录入主人面容") {
+                            actions.enrollPrimary()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(snap.isEnrolling)
+
+                        if snap.hasTemplates {
+                            Button("追加模板（如戴眼镜）") {
+                                actions.enrollAlternate()
+                            }
+                            .disabled(snap.isEnrolling)
+                        }
+                    }
+                    if snap.learnedTemplateCount > 0 {
+                        Button("重置自动学习的面容") {
+                            actions.resetLearned()
+                            tick &+= 1
+                        }
+                    }
+                    if snap.hasTemplates {
+                        Button("清除全部面容模板…", role: .destructive) {
+                            actions.clearTemplates()
+                            tick &+= 1
+                        }
+                        .disabled(snap.isEnrolling)
+                    }
+                } header: {
+                    Text("主人面容")
+                } footer: {
+                    Text("只保存本地特征向量。识别到你本人时会自动微调模板以适应光线变化；戴眼镜或更换常驻环境可再追加一条模板。")
+                        .foregroundStyle(.secondary)
+                }
+
+                Section {
+                    LabeledContent("端侧人脸模型") {
+                        if snap.isModelAvailable {
+                            Label("已就绪", systemImage: "checkmark.circle.fill")
+                                .foregroundStyle(.green)
+                        } else {
+                            Label("未安装", systemImage: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                    if !snap.isModelAvailable {
+                        Text("模型路径：\(snap.modelPath)")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                    LabeledContent("实时视觉调试窗") {
+                        Button(snap.isDebugWindowOpen ? "关闭调试窗" : "打开调试窗") {
+                            actions.toggleDebugMonitor()
+                            tick &+= 1
+                        }
+                    }
+                } header: {
+                    Text("模型与排查")
+                } footer: {
+                    Text("调试窗关闭时零绘制开销；遮挡期间可按住 ⌃⌥ 临时清晰查看，误遮时可点击顶部「这是我」纠偏。")
+                        .foregroundStyle(.secondary)
+                }
             }
+            .formStyle(.grouped)
         }
-        .formStyle(.grouped)
+    }
+
+    private func stateLabel(for snap: AntiPeepPanelSnapshot) -> String {
+        if snap.isPaused { return "暂停中（剩余约 \(snap.pauseRemainingMinutes) 分钟）" }
+        if snap.isSuspendedBySystem { return "系统锁屏/休眠待机中" }
+        if snap.phase == .shielding { return "检测到旁人，正在保护屏幕" }
+        if snap.phase == .temporarilyCleared { return "临时清晰查看中" }
+        return snap.isCameraRunning ? "监控中" : "启动中"
+    }
+
+    private var responseFooter: String {
+        switch response {
+        case .blur:
+            return "整屏实时重度模糊，最安全。按住 ⌃⌥ 可临时看清，松开恢复。"
+        case .dim:
+            return "整屏大幅压暗，自己凑近仍可辨认，旁人难以看清屏幕内容。"
+        case .notify:
+            return "不遮挡画面，仅在顶部提示并在旁人方向的屏幕边缘亮起柔光提醒。"
+        }
     }
 }
 
@@ -643,6 +949,7 @@ private struct PermissionsPane: View {
     @State private var screenRecording = SystemPermissions.screenRecording
     @State private var accessibility = SystemPermissions.accessibility
     @State private var bluetooth = SystemPermissions.bluetooth
+    @State private var camera = AVCaptureDevice.authorizationStatus(for: .video)
     @State private var grabbed = false
     private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
@@ -656,6 +963,16 @@ private struct PermissionsPane: View {
                 // copy v15 §17.1-2
                 row("蓝牙", ok: bluetooth == .allowed, detail: "用来和配对的手机连接。关掉的话，手机就找不到这台电脑。") {
                     if bluetooth == .notDetermined { actions.requestBluetooth() } else { SystemPermissions.openPrivacy("Privacy_Bluetooth") }
+                }
+                row("相机", ok: camera == .authorized, detail: "本地视觉防偷窥与面容录入（画面仅本机实时处理，不保存不上传）") {
+                    if camera == .notDetermined {
+                        Task {
+                            _ = await AVCaptureDevice.requestAccess(for: .video)
+                            await MainActor.run { camera = AVCaptureDevice.authorizationStatus(for: .video) }
+                        }
+                    } else {
+                        SystemPermissions.openPrivacy("Privacy_Camera")
+                    }
                 }
             } header: {
                 Text("系统权限")
@@ -683,6 +1000,7 @@ private struct PermissionsPane: View {
             screenRecording = SystemPermissions.screenRecording
             accessibility = SystemPermissions.accessibility
             bluetooth = SystemPermissions.bluetooth
+            camera = AVCaptureDevice.authorizationStatus(for: .video)
         }
     }
 

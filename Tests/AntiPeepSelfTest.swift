@@ -322,7 +322,7 @@ await MainActor.run {
         check(!coord.temporaryClearHeld, "只提醒时按住 ⌃⌥ 不进入临时看清")
     }
 
-    print("== 9. 主人离开：满设定时长触发一次，主人回来后重新计 ==")
+    print("== 9. 主人离开：与防偷窥提示/模糊解耦，满设定时长触发一次，主人回来后重新计 ==")
     do {
         let sched = FakeScheduler()
         var policy = AntiPeepPolicy.default
@@ -338,16 +338,129 @@ await MainActor.run {
         coord.handleVisionState(.ownerClear)
         coord.handleVisionState(.ownerAbsent(duration: 31))
         check(fired == 2, "主人回来过之后再次离开，重新触发")
+
+        // 防偷窥暂停期间：旁人不触发防偷窥模糊，但主人离开自动盖幕布仍照常生效
         coord.pause()
+        coord.handleVisionState(.peepingConfirmed(strangerCount: 1, direction: .left))
+        check(!coord.presentation.isActive, "防偷窥暂停期间不弹出防偷窥模糊")
         coord.handleVisionState(.ownerClear)
         coord.handleVisionState(.ownerAbsent(duration: 60))
-        check(fired == 2, "暂停期间不触发")
+        check(fired == 3, "防偷窥暂停期间主人离开仍照常触发自动盖幕布（解耦）")
+
+        // 防偷窥完全关闭（isEnabled=false）且期间有陌生人经过/坐下：不触发防偷窥提示，仍按时触发自动盖幕布
+        let sched2 = FakeScheduler()
+        var p2 = AntiPeepPolicy.default
+        p2.awayWhenOwnerLeftAfter = 30
+        let decoupled = AntiPeepCoordinator(policy: p2, isEnabled: false, now: { sched2.now }, scheduler: sched2)
+        var decoupledFired = 0
+        decoupled.onOwnerLeft = { decoupledFired += 1 }
+        decoupled.handleOwnerPresence(ownerPresent: true, hasThreat: false)
+        sched2.advance(by: 1)
+        decoupled.handleOwnerPresence(ownerPresent: false, hasThreat: false)
+        sched2.advance(by: 10)
+        // 陌生人坐到电脑前：视觉引擎会切到 peepingConfirmed，但防偷窥关闭不弹提示，且不中断离开计时
+        decoupled.handleVisionState(.peepingConfirmed(strangerCount: 1, direction: .front))
+        decoupled.handleOwnerPresence(ownerPresent: false, hasThreat: true)
+        check(!decoupled.presentation.isActive, "防偷窥关闭时不弹偷窥模糊/提醒")
+        check(decoupledFired == 0, "离开 10s 尚未满 30s 不触发")
+        sched2.advance(by: 20)
+        decoupled.handleOwnerPresence(ownerPresent: false, hasThreat: true)
+        check(decoupledFired == 1, "防偷窥关闭且陌生人在场时，主人离开满 30s 仍触发自动盖幕布")
 
         let off = AntiPeepCoordinator(policy: .default, now: { sched.now }, scheduler: sched)
         var offFired = false
         off.onOwnerLeft = { offFired = true }
         off.handleVisionState(.ownerAbsent(duration: 600))
         check(!offFired, "默认关闭：离开再久也不触发")
+    }
+
+    print("== 10. 主人回来自动撤下离开幕布（与防偷窥解耦） ==")
+    do {
+        // 10a. 默认关闭：离开后回来绝不自动撤下
+        let sched0 = FakeScheduler()
+        let coord0 = AntiPeepCoordinator(policy: .default, now: { sched0.now }, scheduler: sched0)
+        var returned0 = 0
+        coord0.onOwnerReturned = { returned0 += 1 }
+        coord0.handleVisionState(.ownerAbsent(duration: 30))
+        coord0.setAwayCurtainActive(true)
+        coord0.handleOwnerPresence(ownerPresent: true, hasThreat: false)
+        sched0.advance(by: 0.5)
+        coord0.handleOwnerPresence(ownerPresent: true, hasThreat: false)
+        check(returned0 == 0, "默认关闭：主人回来不自动撤下幕布")
+
+        // 10b. 自动离开进入离开模式：立即武装，需满足最少帧数与持续时长才撤下，且只触发一次
+        let sched = FakeScheduler()
+        var policy = AntiPeepPolicy.default
+        policy.liftAwayWhenOwnerReturned = true
+        let coord = AntiPeepCoordinator(policy: policy, isEnabled: false, now: { sched.now }, scheduler: sched)
+        var returned = 0
+        coord.onOwnerReturned = {
+            returned += 1
+            coord.setAwayCurtainActive(false)
+        }
+        coord.handleVisionState(.ownerAbsent(duration: 30))
+        coord.setAwayCurtainActive(true)
+        check(coord.isOwnerReturnArmed, "防偷窥关闭时，离开状态进入离开模式仍立即武装")
+
+        coord.handleOwnerPresence(ownerPresent: true, hasThreat: false)
+        check(returned == 0, "仅 1 帧不触发")
+        sched.advance(by: 0.2)
+        coord.handleOwnerPresence(ownerPresent: true, hasThreat: false)
+        check(returned == 0, "2 帧但未满 0.45s 时长不触发（过滤快速走过）")
+        sched.advance(by: 0.3)
+        coord.handleOwnerPresence(ownerPresent: true, hasThreat: false)
+        check(returned == 1, "防偷窥关闭时，连续干净识别满 2 帧且满 0.45s 后自动撤下幕布")
+        check(!coord.isOwnerReturnArmed && !coord.isAwayCurtainActive, "撤下后解除武装")
+
+        // 10c. 主人正坐在屏幕前手动盖上幕布：不立刻撤下；短暂低头 1.5s 不武装；离开满 3s 后才武装
+        coord.handleOwnerPresence(ownerPresent: true, hasThreat: false)
+        coord.setAwayCurtainActive(true)
+        check(!coord.isOwnerReturnArmed, "主人在屏幕前盖上幕布时不立即武装")
+        sched.advance(by: 0.5)
+        coord.handleOwnerPresence(ownerPresent: true, hasThreat: false)
+        sched.advance(by: 0.5)
+        coord.handleOwnerPresence(ownerPresent: true, hasThreat: false)
+        check(returned == 1, "主人一直坐在屏幕前不会把自己刚盖上的幕布撤掉")
+
+        // 短暂离镜 1.5s 后抬头：不足 3s 不武装
+        coord.handleOwnerPresence(ownerPresent: false, hasThreat: false)
+        sched.advance(by: 1.5)
+        coord.handleOwnerPresence(ownerPresent: false, hasThreat: false)
+        check(!coord.isOwnerReturnArmed, "离开 1.5s 未满 3s 宽限不武装")
+        coord.handleOwnerPresence(ownerPresent: true, hasThreat: false)
+        sched.advance(by: 0.6)
+        coord.handleOwnerPresence(ownerPresent: true, hasThreat: false)
+        check(returned == 1 && !coord.isOwnerReturnArmed, "短暂离镜后抬头仍不触发")
+
+        // 真正离开满 3s 后武装，再回来则自动撤下
+        coord.handleOwnerPresence(ownerPresent: false, hasThreat: false)
+        sched.advance(by: 3.0)
+        coord.handleOwnerPresence(ownerPresent: false, hasThreat: false)
+        check(coord.isOwnerReturnArmed, "连续离开满 3s 后成功武装")
+
+        // 10d. 回来时身旁有旁人注视/待复核人脸：即使防偷窥关闭也拒绝撤下，等旁人离开后才撤下
+        coord.handleOwnerPresence(ownerPresent: true, hasThreat: true)
+        sched.advance(by: 0.6)
+        coord.handleOwnerPresence(ownerPresent: true, hasThreat: true)
+        check(returned == 1, "主人身旁有旁人威胁时拒绝自动撤下幕布")
+
+        // 旁人离开后，主人干净在场满 0.45s 撤下
+        coord.handleOwnerPresence(ownerPresent: true, hasThreat: false)
+        sched.advance(by: 0.5)
+        coord.handleOwnerPresence(ownerPresent: true, hasThreat: false)
+        check(returned == 2, "旁人离开且主人持续干净在场后自动撤下")
+
+        // 10e. 防偷窥开启但暂停 15 分钟期间：归来自动撤幕布不受影响
+        coord.setEnabled(true)
+        sched.advance(by: 30)
+        coord.handleVisionState(.ownerAbsent(duration: 30))
+        coord.setAwayCurtainActive(true)
+        check(coord.isOwnerReturnArmed, "离开 30s 后再次进入离开模式立即武装")
+        coord.pause()
+        coord.handleOwnerPresence(ownerPresent: true, hasThreat: false)
+        sched.advance(by: 0.5)
+        coord.handleOwnerPresence(ownerPresent: true, hasThreat: false)
+        check(returned == 3, "防偷窥暂停期间主人回来仍可独立自动撤下幕布")
     }
 }
 

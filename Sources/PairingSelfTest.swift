@@ -181,6 +181,25 @@ enum PairingSelfTest {
                "保持唤醒状态：app 名截到 64 字节以内、不切断字符")
         expect(PairingCrypto.openState(ka, phoneID: kaID, key: key) == nil, "保持唤醒状态：不会被当成幕布状态")
 
+        // 13d. 视觉防偷窥状态（0x10）与网络白名单
+        let ap = PairingCrypto.makeAntiPeepState(phoneID: kaID, seq: 50,
+                                                 mode: PairingCrypto.AntiPeepWireMode.paused.rawValue,
+                                                 pauseEndsAt: 1_800_000_900, key: key)
+        let apOpened = PairingCrypto.openAntiPeepState(ap, phoneID: kaID, key: key)
+        expect(PairingCrypto.kind(of: ap) == .antiPeepState && apOpened?.seq == 50
+               && apOpened?.mode == PairingCrypto.AntiPeepWireMode.paused.rawValue
+               && apOpened?.pauseEndsAt == 1_800_000_900,
+               "防偷窥状态：签了能打开，字段一样")
+        expect(PairingCrypto.openAntiPeepState(ap, phoneID: UUID(), key: key) == nil
+               && PairingCrypto.openAntiPeepState(ap, phoneID: kaID, key: otherKey) == nil,
+               "防偷窥状态：别的手机 / 别的钥匙验不过")
+        var apBad = [UInt8](ap); apBad[26] = 4
+        expect(PairingCrypto.openAntiPeepState(Data(apBad), phoneID: kaID, key: key) == nil, "防偷窥状态：改了 mode 验不过")
+        expect(NetworkPolicy.allows(command: "peep:on") && NetworkPolicy.allows(command: "peep:off")
+               && NetworkPolicy.allows(command: "peep:pause") && NetworkPolicy.allows(command: "peep:resume")
+               && !NetworkPolicy.allows(command: "peep:clear"),
+               "防偷窥命令：仅放行 on/off/pause/resume")
+
         let state = mac.stateMessage(closed: true, for: phoneID)!
         expect(PairingCrypto.openState(state, phoneID: phoneID, key: key)?.closed == true, "状态：签名的「盖上」能验过")
         expect(PairingCrypto.openState(state, phoneID: UUID(), key: key) == nil, "状态：发给别的手机的不认")

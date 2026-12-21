@@ -134,6 +134,10 @@ final class LiveBlurCurtainView: NSView {
         set { bannerView.onConfirm = newValue }
     }
 
+    func setConfirmHovered(_ hovered: Bool) {
+        bannerView.setConfirmHovered(hovered)
+    }
+
     override func layout() {
         super.layout()
         CATransaction.begin()
@@ -432,6 +436,7 @@ final class LiveBlurCurtainView: NSView {
 
 @MainActor
 private final class PeepBannerView: NSView {
+    private let effectView = NSVisualEffectView()
     private let iconView = NSImageView()
     private let statusLabel = NSTextField(labelWithString: "")
     private let dotLabel = NSTextField(labelWithString: "·")
@@ -442,11 +447,20 @@ private final class PeepBannerView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.cornerRadius = 17
-        layer?.masksToBounds = true
-        layer?.backgroundColor = NSColor(calibratedWhite: 0.08, alpha: 0.72).cgColor
-        layer?.borderWidth = 1
-        layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
+        layer?.backgroundColor = NSColor.clear.cgColor
+
+        effectView.translatesAutoresizingMaskIntoConstraints = false
+        effectView.blendingMode = .behindWindow
+        effectView.material = .hudWindow
+        effectView.state = .active
+        effectView.appearance = NSAppearance(named: .darkAqua)
+        effectView.wantsLayer = true
+        effectView.layer?.cornerRadius = 17
+        effectView.layer?.masksToBounds = true
+        effectView.layer?.backgroundColor = NSColor(calibratedWhite: 0.06, alpha: 0.36).cgColor
+        effectView.layer?.borderWidth = 1
+        effectView.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+        addSubview(effectView)
 
         iconView.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .semibold)
         iconView.contentTintColor = NSColor.white.withAlphaComponent(0.92)
@@ -460,7 +474,7 @@ private final class PeepBannerView: NSView {
         dotLabel.textColor = NSColor.white.withAlphaComponent(0.38)
 
         hintLabel.font = .systemFont(ofSize: 11.5, weight: .regular)
-        hintLabel.textColor = NSColor.white.withAlphaComponent(0.66)
+        hintLabel.textColor = NSColor.white.withAlphaComponent(0.68)
         hintLabel.lineBreakMode = .byTruncatingTail
 
         confirmButton.target = self
@@ -473,15 +487,19 @@ private final class PeepBannerView: NSView {
         stack.alignment = .centerY
         stack.spacing = 7
         stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
+        effectView.addSubview(stack)
 
         NSLayoutConstraint.activate([
             heightAnchor.constraint(equalToConstant: 34),
+            effectView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            effectView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            effectView.topAnchor.constraint(equalTo: topAnchor),
+            effectView.bottomAnchor.constraint(equalTo: bottomAnchor),
             iconView.widthAnchor.constraint(equalToConstant: 15),
             iconView.heightAnchor.constraint(equalToConstant: 15),
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
-            stack.centerYAnchor.constraint(equalTo: centerYAnchor),
+            stack.leadingAnchor.constraint(equalTo: effectView.leadingAnchor, constant: 14),
+            stack.trailingAnchor.constraint(equalTo: effectView.trailingAnchor, constant: -6),
+            stack.centerYAnchor.constraint(equalTo: effectView.centerYAnchor),
         ])
     }
 
@@ -500,6 +518,10 @@ private final class PeepBannerView: NSView {
         confirmButton.isHidden ? nil : confirmButton.convert(confirmButton.bounds, to: self)
     }
 
+    func setConfirmHovered(_ hovered: Bool) {
+        confirmButton.isHovered = hovered
+    }
+
     @objc private func confirmTapped() { onConfirm?() }
 
     func update(iconName: String, statusText: String, hintText: String, showsConfirm: Bool) {
@@ -510,12 +532,20 @@ private final class PeepBannerView: NSView {
         dotLabel.isHidden = trimmedHint.isEmpty
         hintLabel.isHidden = trimmedHint.isEmpty
         confirmButton.isHidden = !showsConfirm
+        if !showsConfirm { confirmButton.isHovered = false }
     }
 }
 
-/// 提示条里的胶囊按钮：窗口不激活 LockCurtain，所以第一下点击就要生效
+/// 提示条里的胶囊按钮：窗口不激活 LockCurtain，所以第一下点击就要生效，并具备悬停提亮与按压缩放
 @MainActor
 private final class BannerButton: NSButton {
+    var isHovered = false {
+        didSet {
+            guard isHovered != oldValue else { return }
+            updateAppearance(pressed: false)
+        }
+    }
+
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         isBordered = false
@@ -544,6 +574,31 @@ private final class BannerButton: NSButton {
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        updateAppearance(pressed: true)
+        super.mouseDown(with: event)
+        updateAppearance(pressed: false)
+    }
+
+    private func updateAppearance(pressed: Bool) {
+        guard let layer else { return }
+        let alpha: CGFloat = pressed ? 0.34 : (isHovered ? 0.28 : 0.18)
+        let scale: CGFloat = pressed ? 0.96 : 1.0
+        var t = CATransform3DIdentity
+        if scale != 1.0 {
+            let mx = bounds.midX, my = bounds.midY
+            t = CATransform3DTranslate(t, mx, my, 0)
+            t = CATransform3DScale(t, scale, scale, 1)
+            t = CATransform3DTranslate(t, -mx, -my, 0)
+        }
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(0.14)
+        CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(controlPoints: 0.23, 1.0, 0.32, 1.0))
+        layer.backgroundColor = NSColor.white.withAlphaComponent(alpha).cgColor
+        layer.transform = t
+        CATransaction.commit()
+    }
 }
 
 // ============================================================================
@@ -812,7 +867,10 @@ final class PeekingWindowPool {
     private func stopInputPoll() {
         inputPoll?.invalidate()
         inputPoll = nil
-        for entry in entries.values { entry.window.ignoresMouseEvents = true }
+        for entry in entries.values {
+            entry.window.ignoresMouseEvents = true
+            entry.view.setConfirmHovered(false)
+        }
         if clearKeyHeld {
             clearKeyHeld = false
             onClearKeyChange?(false)
@@ -830,6 +888,7 @@ final class PeekingWindowPool {
         let mouse = NSEvent.mouseLocation
         for entry in entries.values {
             let over = entry.view.confirmButtonScreenFrame?.contains(mouse) ?? false
+            entry.view.setConfirmHovered(over)
             if entry.window.ignoresMouseEvents == over { entry.window.ignoresMouseEvents = !over }
         }
     }

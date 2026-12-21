@@ -137,6 +137,8 @@ final class BLECurtainLink: NSObject, CurtainLink {
     private var lastAwakeSeq: UInt64 = 0
     /// 电脑最近一条验过签名的保持唤醒状态是什么时候到的（快捷指令「保持唤醒」只认签收之后新到的）
     private(set) var lastAwakeAt: Date?
+    /// AntiPeepState（0x10）自己记一份 seq
+    private var lastAntiPeepSeq: UInt64 = 0
 
     // 待撤销（protocol-v3 §5）
     /// 旁路中心：不是现在这台、也不是来配对的那台；只为撤销配对那一条收发
@@ -364,6 +366,13 @@ final class BLECurtainLink: NSObject, CurtainLink {
     func setKeepAwake(_ choice: KeepAwakeChoice) async -> Bool {
         guard activePath != nil else { return false }
         Self.linkLog.info("keep-awake command \(choice.command, privacy: .public)")
+        return await sendCommand(choice.command, ackSeconds: 5) == .ok
+    }
+
+    /// 视觉防偷窥：签名命令，5 秒内要电脑签收；新状态由电脑随后的 AntiPeepState 报回来
+    func setAntiPeep(_ choice: AntiPeepChoice) async -> Bool {
+        guard activePath != nil else { return false }
+        Self.linkLog.info("anti-peep command \(choice.command, privacy: .public)")
         return await sendCommand(choice.command, ackSeconds: 5) == .ok
     }
 
@@ -682,6 +691,7 @@ final class BLECurtainLink: NSObject, CurtainLink {
         publish {
             $0.phase = .open
             $0.keepAwake = nil
+            $0.antiPeep = nil
         }
         markReady()
         // 让新电脑报一次幕布状态
@@ -879,6 +889,7 @@ final class BLECurtainLink: NSObject, CurtainLink {
         ready = false
         lastStateSeq = 0
         lastAwakeSeq = 0
+        lastAntiPeepSeq = 0
         finishCover(.unavailable)
         finishLift(.unavailable)
         awaitingLiftOpen = false
@@ -889,6 +900,7 @@ final class BLECurtainLink: NSObject, CurtainLink {
             $0.connection = .notPaired
             $0.macName = nil
             $0.keepAwake = nil
+            $0.antiPeep = nil
         }
     }
 
@@ -970,6 +982,8 @@ final class BLECurtainLink: NSObject, CurtainLink {
             applyState(message, via: .bluetooth)
         case .keepAwakeState:
             applyKeepAwake(message, via: .bluetooth)
+        case .antiPeepState:
+            applyAntiPeep(message, via: .bluetooth)
         case .poll:
             answerPoll(message)
         case .liftResult:
@@ -1066,6 +1080,20 @@ final class BLECurtainLink: NSObject, CurtainLink {
             return
         }
         publish { $0.keepAwake = state }
+    }
+
+    private func applyAntiPeep(_ message: Data, via path: LinkPath) {
+        guard let record = PhoneKeychain.loadLink(),
+              let report = PairingCrypto.openAntiPeepState(message, phoneID: PhoneKeychain.phoneID(),
+                                                           key: SymmetricKeyBox(record.key).key),
+              report.seq > lastAntiPeepSeq else { return }
+        if path == .bluetooth { noteVerifiedFromMac("anti-peep state") }
+        lastAntiPeepSeq = report.seq
+        guard let state = AntiPeepState(mode: report.mode, pauseEndsAt: report.pauseEndsAt) else {
+            Self.linkLog.info("anti-peep state: unknown mode \(report.mode); ignored")
+            return
+        }
+        publish { $0.antiPeep = state }
     }
 
     /// 电脑用现在的钥匙签了撤销通知：钥匙删掉，界面回到没配对
@@ -1322,6 +1350,8 @@ final class BLECurtainLink: NSObject, CurtainLink {
             applyState(message, via: .network)
         case .keepAwakeState:
             applyKeepAwake(message, via: .network)
+        case .antiPeepState:
+            applyAntiPeep(message, via: .network)
         case .revoke:
             guard let record = PhoneKeychain.loadLink(),
                   PairingCrypto.verifyRevoke(message, phoneID: PhoneKeychain.phoneID(),

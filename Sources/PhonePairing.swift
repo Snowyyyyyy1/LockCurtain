@@ -154,6 +154,10 @@ final class PhonePairing: NSObject, ObservableObject {
     var onKeepAwake: ((String) -> Bool)?
     /// 现在的保持唤醒状态（报给手机）
     var keepAwakeState: () -> (mode: PairingCrypto.KeepAwakeMode, endsAt: UInt64, appName: String) = { (.off, 0, "") }
+    /// 手机发来的 peep:* 命令（peep:on / peep:off / peep:pause / peep:resume）
+    var onAntiPeep: ((String) -> Void)?
+    /// 现在的视觉防偷窥状态（报给手机）
+    var antiPeepState: () -> (mode: PairingCrypto.AntiPeepWireMode, pauseEndsAt: UInt64) = { (.unavailable, 0) }
 
     /// 每台手机的名字 / 配对时间 / 最后连上时间：{phoneID: {name, pairedAt, lastSeen}}
     private static let phoneInfoKey = "phonePairing.phoneInfo"
@@ -452,6 +456,12 @@ final class PhonePairing: NSObject, ObservableObject {
         gateway.reportKeepAwake()
     }
 
+    /// 视觉防偷窥状态变了：告诉已连上、认过身份的手机
+    func reportAntiPeep() {
+        for peer in peers.values { sendAntiPeep(to: peer) }
+        gateway.reportAntiPeep()
+    }
+
     /// 只报给蓝牙上的手机（网络手机发的 awake: 命令，网关自己已经报给网络手机了）
     private func reportKeepAwakeOverBluetooth() {
         for peer in peers.values { sendKeepAwake(to: peer) }
@@ -461,6 +471,14 @@ final class PhonePairing: NSObject, ObservableObject {
         guard let id = peer.phoneID else { return }
         let s = keepAwakeState()
         if let message = authority.keepAwakeStateMessage(mode: s.mode, endsAt: s.endsAt, appName: s.appName, for: id) {
+            send(message, to: peer)
+        }
+    }
+
+    private func sendAntiPeep(to peer: Peer) {
+        guard let id = peer.phoneID else { return }
+        let s = antiPeepState()
+        if let message = authority.antiPeepStateMessage(mode: s.mode, pauseEndsAt: s.pauseEndsAt, for: id) {
             send(message, to: peer)
         }
     }
@@ -857,6 +875,7 @@ final class PhonePairing: NSObject, ObservableObject {
         gateway.canCover = { [weak self] in self?.canCover() ?? false }
         gateway.curtainClosed = { [weak self] in self?.curtainClosed ?? false }
         gateway.keepAwakeState = { [weak self] in self?.keepAwakeState() ?? (.off, 0, "") }
+        gateway.antiPeepState = { [weak self] in self?.antiPeepState() ?? (.unavailable, 0) }
         gateway.onCommand = { [weak self] command, phoneID in self?.handleNetworkCommand(command, phoneID: phoneID) }
         gateway.onStatusChanged = { [weak self] in
             guard let self, self.networkEnabled else { return }
@@ -895,6 +914,11 @@ final class PhonePairing: NSObject, ObservableObject {
         if lower.hasPrefix("awake:") {
             // 网关自己会把新的保持唤醒状态推给网络手机；这里只补上蓝牙那边
             if applyKeepAwake(lower, phoneID: phoneID) { reportKeepAwakeOverBluetooth() }
+            return
+        }
+        if lower.hasPrefix("peep:") {
+            Self.log("net: anti-peep command \(lower) from \(phoneID.uuidString)")
+            onAntiPeep?(lower)
             return
         }
         if lower == "away" {
@@ -1038,6 +1062,11 @@ final class PhonePairing: NSObject, ObservableObject {
             if applyKeepAwake(lower, phoneID: phoneID) { reportKeepAwake() }
             return
         }
+        if lower.hasPrefix("peep:") {
+            Self.log("phone \(phoneID.uuidString) anti-peep command \(lower)")
+            onAntiPeep?(lower)
+            return
+        }
         switch lower {
         case "lift-poll":
             // 手机要撤下：马上要一个新 nonce，不等下一个 2 秒。收据已经排在前面。
@@ -1061,9 +1090,10 @@ final class PhonePairing: NSObject, ObservableObject {
                 peer.peripheral.readRSSI()
             }
         case "ping":
-            // 握手确认 / 重连时表明身份：把现在的幕布状态、保持唤醒状态告诉它
+            // 握手确认 / 重连时表明身份：把现在的幕布状态、保持唤醒与防偷窥状态告诉它
             if let state = authority.stateMessage(closed: curtainClosed, for: phoneID) { send(state, to: peer) }
             sendKeepAwake(to: peer)
+            sendAntiPeep(to: peer)
             if !windowOpen { central?.stopScan() }
         case "unpair":
             // 顺序：签名的 Ack 0 已经在 receive 里先排进写队列，这里才删钥匙，写完再断开

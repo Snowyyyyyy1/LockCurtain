@@ -124,6 +124,11 @@ final class AppModel {
     private(set) var keepAwakeDidFail = false
     /// 签收了就加一（.sensoryFeedback(.selection)）
     private(set) var keepAwakeSuccessCount = 0
+    /// 视觉防偷窥：电脑报来的状态（nil = 老电脑不报）
+    private(set) var antiPeep: AntiPeepState?
+    private(set) var isSendingAntiPeep = false
+    private(set) var antiPeepDidFail = false
+    private(set) var antiPeepSuccessCount = 0
     private(set) var isAway = false
     private(set) var lastEventText = "没连上"
     private(set) var lastEventDate = Date()
@@ -179,6 +184,8 @@ final class AppModel {
     @ObservationIgnored private var demoLiftTask: Task<Void, Never>?
     @ObservationIgnored private var keepAwakeTask: Task<Void, Never>?
     @ObservationIgnored private var keepAwakeTimeoutTask: Task<Void, Never>?
+    @ObservationIgnored private var antiPeepTask: Task<Void, Never>?
+    @ObservationIgnored private var antiPeepTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var lastPhoneLiftCount = 0
     /// Bumped on every 「再找一次」 tap (light impact haptic)
     private(set) var findAgainTapCount = 0
@@ -451,6 +458,68 @@ final class AppModel {
         keepAwakeTimeoutTask?.cancel()
         isSendingKeepAwake = false
         keepAwakeDidFail = false
+    }
+
+    // MARK: - 视觉防偷窥（跨端同步与快捷控制）
+
+    /// 已连上且电脑报过可用状态时才可切换（未录入面容时只读显示）
+    var canControlAntiPeep: Bool {
+        guard connection == .connected, let antiPeep else { return false }
+        return antiPeep != .unavailable
+    }
+
+    func antiPeepDisplayValue(at now: Date) -> String {
+        guard connection == .connected, let antiPeep else { return "—" }
+        switch antiPeep {
+        case .unavailable: return "未录入面容"
+        case .off: return "关"
+        case .monitoring: return "监控中"
+        case .shielding: return "防窥保护中"
+        case .paused(let until):
+            let rem = until.timeIntervalSince(now)
+            if rem <= 0 { return "监控中" }
+            let mins = max(1, Int((rem / 60).rounded(.up)))
+            return "暂停 · 剩 \(mins) 分"
+        }
+    }
+
+    func setAntiPeep(_ choice: AntiPeepChoice) {
+        guard canControlAntiPeep, !isSendingAntiPeep else { return }
+        isSendingAntiPeep = true
+        antiPeepDidFail = false
+        antiPeepTask?.cancel()
+        antiPeepTimeoutTask?.cancel()
+        antiPeepTask = Task { [weak self] in
+            guard let self else { return }
+            let ok = await self.link.setAntiPeep(choice)
+            guard !Task.isCancelled, self.isSendingAntiPeep else { return }
+            self.finishAntiPeep(ok)
+        }
+        antiPeepTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            guard let self, !Task.isCancelled, self.isSendingAntiPeep else { return }
+            self.antiPeepTask?.cancel()
+            self.finishAntiPeep(false)
+        }
+    }
+
+    private func finishAntiPeep(_ ok: Bool) {
+        antiPeepTimeoutTask?.cancel()
+        antiPeepTimeoutTask = nil
+        isSendingAntiPeep = false
+        if ok {
+            antiPeepDidFail = false
+            antiPeepSuccessCount += 1
+        } else {
+            antiPeepDidFail = true
+        }
+    }
+
+    private func resetAntiPeepSending() {
+        antiPeepTask?.cancel()
+        antiPeepTimeoutTask?.cancel()
+        isSendingAntiPeep = false
+        antiPeepDidFail = false
     }
 
     /// 配过对、不在演示、没连上：现在是哪一段；其他时候是 nil
@@ -761,6 +830,7 @@ final class AppModel {
         didTimeOut = false
         coverMissingPermission = false
         resetKeepAwakeSending()
+        resetAntiPeepSending()
 
         demoLiftTask?.cancel()
         liftTask?.cancel()
@@ -855,6 +925,7 @@ final class AppModel {
         justPaired = false
         macName = nil
         resetKeepAwakeSending()
+        resetAntiPeepSending()
         forgetLastKnown()
         UserDefaults.standard.removeObject(forKey: Keys.macName)
         forgetNetworkAddress()
@@ -938,9 +1009,13 @@ final class AppModel {
         }
         if snapshot.connection != connection {
             coverMissingPermission = false
-            if snapshot.connection != .connected { resetKeepAwakeSending() }
+            if snapshot.connection != .connected {
+                resetKeepAwakeSending()
+                resetAntiPeepSending()
+            }
         }
         keepAwake = snapshot.keepAwake
+        antiPeep = snapshot.antiPeep
         if snapshot.phoneLiftCount != lastPhoneLiftCount {
             if snapshot.phoneLiftCount > lastPhoneLiftCount, snapshot.phase == .open,
                snapshot.connection == .connected,

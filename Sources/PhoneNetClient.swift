@@ -247,6 +247,9 @@ final class PhoneNetClient: @unchecked Sendable {
         case .keepAwakeState?:
             guard let s = PairingCrypto.openKeepAwakeState(message, phoneID: id, key: key), accept(seq: s.seq, at: t) else { return }
             onMessage(message)
+        case .antiPeepState?:
+            guard let s = PairingCrypto.openAntiPeepState(message, phoneID: id, key: key), accept(seq: s.seq, at: t) else { return }
+            onMessage(message)
         case .poll?:
             // 只在电脑已经用签名的 Ack 认过我们之后才收（录下来的旧 Poll 最多换来一次 Ack 2）
             guard state == .ready, let nonce = PairingCrypto.openPoll(message, phoneID: id, key: key) else { return }

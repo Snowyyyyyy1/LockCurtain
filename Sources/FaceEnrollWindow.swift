@@ -153,7 +153,7 @@ final class FaceEnrollWindowController: NSObject, NSWindowDelegate {
     func show(role: FaceTemplateRole, label: String) {
         if window == nil {
             let w = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 440, height: 530),
+                contentRect: NSRect(x: 0, y: 0, width: 440, height: 492),
                 styleMask: [.titled, .closable],
                 backing: .buffered,
                 defer: false
@@ -169,7 +169,7 @@ final class FaceEnrollWindowController: NSObject, NSWindowDelegate {
                 onClose: { [weak self] in self?.close() }
             ))
             w.contentViewController = host
-            w.setContentSize(NSSize(width: 440, height: 530))
+            w.setContentSize(NSSize(width: 440, height: 492))
 
             if let v = (NSScreen.screens.first ?? NSScreen.main)?.visibleFrame {
                 let sz = w.frame.size
@@ -341,11 +341,15 @@ private final class FaceEnrollViewModel: ObservableObject {
                 },
                 onFrameFeedback: { [weak self] fb in
                     guard let self else { return }
+                    let prevSegments = self.pose?.collectedSegments ?? 0
                     self.faceBoxes = fb.faceBoxes
                     self.pose = fb
                     self.latestQuality = fb.latestQuality
                     self.guidanceText = fb.guidanceText
                     self.isAcceptableFrame = fb.isAcceptableFrame
+                    if fb.collectedSegments > prevSegments {
+                        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+                    }
                 }
             )
 
@@ -357,6 +361,7 @@ private final class FaceEnrollViewModel: ObservableObject {
             case .success(let template):
                 let total = self.visionGuard.templateCount
                 self.stage = .succeeded(label: template.label, totalCount: total)
+                NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
                 AntiPeepHUD.shared.show(
                     .success,
                     title: "面容录入成功",
@@ -392,16 +397,22 @@ private struct FaceEnrollView: View {
     @ObservedObject var model: FaceEnrollViewModel
     let onClose: () -> Void
 
+    private var appDisplayName: String {
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+            ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String)
+            ?? "LockCurtain"
+    }
+
     var body: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 14) {
             headerSection
             previewStage
-            statusAndProgressSection
+            statusStrip
             Spacer(minLength: 0)
             footerButtons
         }
         .padding(20)
-        .frame(width: 440, height: 530)
+        .frame(width: 440, height: 492)
     }
 
     private var headerSection: some View {
@@ -425,8 +436,7 @@ private struct FaceEnrollView: View {
             case .capturing:
                 LiveCameraPreviewView(session: model.previewSession, mirrored: true)
                     .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-                faceBoxOverlay
-                EnrollPoseRing(pose: model.pose, acceptable: model.isAcceptableFrame)
+                EnrollPoseRing(pose: model.pose, acceptable: model.isAcceptableFrame, multiFace: model.faceBoxes.count > 1)
                 topGuidancePill
 
             case .loadingModel:
@@ -463,7 +473,7 @@ private struct FaceEnrollView: View {
                     Text("未获得相机访问权限")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(.white)
-                    Text("请前往「系统设置 → 隐私与安全性 → 相机」，勾选 LockCurtain Debug 后点击重试。")
+                    Text("请前往「系统设置 → 隐私与安全性 → 相机」，勾选 \(appDisplayName) 后点击重试。")
                         .font(.system(size: 12))
                         .foregroundStyle(.white.opacity(0.78))
                         .multilineTextAlignment(.center)
@@ -476,19 +486,7 @@ private struct FaceEnrollView: View {
                 }
 
             case .succeeded(let savedLabel, let totalCount):
-                VStack(spacing: 12) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 56))
-                        .foregroundStyle(.green)
-                    Text("录入成功（共 \(totalCount) 条模板）")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(.white)
-                    Text("已保存「\(savedLabel)」特征模板，现在可以开启视觉防偷窥。")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(.white.opacity(0.8))
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 24)
-                }
+                EnrollSuccessBadge(savedLabel: savedLabel, totalCount: totalCount)
 
             case .failed(let message, let isDenied):
                 VStack(spacing: 12) {
@@ -543,72 +541,54 @@ private struct FaceEnrollView: View {
         }
     }
 
-    private var faceBoxOverlay: some View {
-        GeometryReader { geo in
-            Canvas { ctx, size in
-                let boxColor: Color = model.faceBoxes.count == 1
-                    ? (model.isAcceptableFrame ? .green : .orange)
-                    : .red
-                for box in model.faceBoxes {
-                    let mapped = CameraOverlayMapper.mapTopLeftNormalizedRect(
-                        box,
-                        in: size,
-                        videoAspect: model.videoAspect,
-                        mirrored: true
-                    )
-                    let path = Path(roundedRect: mapped, cornerRadius: 8)
-                    ctx.stroke(path, with: .color(boxColor), lineWidth: 2.5)
-                }
-            }
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .allowsHitTesting(false)
-    }
-
     private var topGuidancePill: some View {
         VStack {
             HStack(spacing: 6) {
                 Circle()
-                    .fill(model.isAcceptableFrame ? Color.green : Color.orange)
-                    .frame(width: 8, height: 8)
+                    .fill(model.faceBoxes.count > 1 ? Color.red : (model.isAcceptableFrame ? Color.green : Color.orange))
+                    .frame(width: 7, height: 7)
                 Text(model.guidanceText)
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
+                    .contentTransition(.opacity)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
-            .background(.black.opacity(0.65), in: Capsule())
+            .background(.ultraThinMaterial, in: Capsule())
+            .environment(\.colorScheme, .dark)
+            .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
             .padding(.top, 12)
             Spacer()
         }
+        .animation(.easeOut(duration: 0.16), value: model.guidanceText)
         .allowsHitTesting(false)
     }
 
-    private var statusAndProgressSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text(progressTitle)
-                    .font(.system(size: 13, weight: .semibold).monospacedDigit())
-                Spacer()
-                if let q = model.latestQuality {
-                    Text(String(format: "质量分 %.2f", q))
-                        .font(.system(size: 12, weight: .medium).monospacedDigit())
-                        .foregroundStyle(q >= 0.35 ? .green : .orange)
-                } else {
-                    Text("质量分 --")
-                        .font(.system(size: 12).monospacedDigit())
+    private var statusStrip: some View {
+        HStack(spacing: 10) {
+            Text(progressTitle)
+                .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                .foregroundStyle(.primary)
+            Spacer()
+            if let q = model.latestQuality {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(q >= 0.35 ? Color.green : Color.orange)
+                        .frame(width: 6, height: 6)
+                    Text(String(format: "清晰度 %.0f%%", min(100, max(0, q * 100))))
+                        .font(.system(size: 11.5, weight: .medium).monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
+            } else {
+                Text("等待人脸…")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.tertiary)
             }
-
-            ProgressView(value: model.pose?.progress ?? 0)
-                .progressViewStyle(.linear)
-                .tint((model.pose?.progress ?? 0) >= 1 ? .green : .accentColor)
-                .animation(.easeOut(duration: 0.25), value: model.pose?.progress ?? 0)
         }
-        .padding(12)
-        .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 12))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 10))
     }
 
     private var progressTitle: String {
@@ -659,14 +639,47 @@ private struct FaceEnrollView: View {
 // MARK: - 转头圆环（像设置面容 ID：先正对定基准，再转头把一圈刻度点亮）
 // ============================================================================
 
+private struct EnrollSuccessBadge: View {
+    let savedLabel: String
+    let totalCount: Int
+    @State private var appeared = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 56))
+                .foregroundStyle(.green)
+                .scaleEffect(appeared || reduceMotion ? 1.0 : 0.85)
+                .opacity(appeared || reduceMotion ? 1.0 : 0)
+                .animation(.spring(response: 0.34, dampingFraction: 0.72), value: appeared)
+            Text("录入成功（共 \(totalCount) 条模板）")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(.white)
+            Text("已保存「\(savedLabel)」特征模板，现在可以开启视觉防偷窥。")
+                .font(.system(size: 12.5))
+                .foregroundStyle(.white.opacity(0.8))
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 24)
+        }
+        .onAppear { appeared = true }
+    }
+}
+
 private struct EnrollPoseRing: View {
     let pose: EnrollmentFrameFeedback?
     let acceptable: Bool
+    var multiFace: Bool = false
 
     private static let radius: CGFloat = 112
     private static let tickLength: CGFloat = 14
     /// 头部偏移（约为眼距比例）换算到圆环上的点：偏移 0.45 时贴到圆环
     private static let offsetScale: CGFloat = 112 / 0.45
+
+    private var haloColor: Color {
+        if multiFace { return .red.opacity(0.75) }
+        return acceptable ? .green.opacity(0.5) : .white.opacity(0.22)
+    }
 
     var body: some View {
         let segments = pose?.coveredSegments ?? []
@@ -681,6 +694,11 @@ private struct EnrollPoseRing: View {
                         .overlay(Circle().frame(width: Self.radius * 2 - 6, height: Self.radius * 2 - 6).blendMode(.destinationOut))
                         .compositingGroup()
                 )
+            // 柔和取景光圈：多脸红、对准绿、待对准白
+            Circle()
+                .strokeBorder(haloColor, lineWidth: 2)
+                .frame(width: Self.radius * 2 - 6, height: Self.radius * 2 - 6)
+                .animation(.easeOut(duration: 0.18), value: haloColor)
             // 正面阶段：内圈进度
             Circle()
                 .trim(from: 0, to: centerFraction)

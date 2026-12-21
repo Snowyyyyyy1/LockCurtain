@@ -34,6 +34,8 @@ enum PrefKey {
     static let antiPeepResponse = "antiPeepResponse"
     /// 视觉防偷窥开着时，主人离开镜头多少秒后自动进入离开模式；0 或没有 = 不自动进入
     static let awayWhenOwnerLeft = "awayWhenOwnerLeft"
+    /// 视觉防偷窥开着时，离开模式下检测到主人回到镜头前自动撤下幕布（默认关）
+    static let liftAwayWhenOwnerReturned = "liftAwayWhenOwnerReturned"
 }
 
 enum Prefs {
@@ -84,6 +86,8 @@ enum Prefs {
     }
     /// 设置里「主人离开后自动进入离开模式」可选的秒数；第一个是打开开关时的默认值
     static let awayWhenOwnerLeftChoices = [30, 15, 60, 120]
+    /// 离开模式下检测到主人回来时自动撤下幕布（默认关）
+    static var liftAwayWhenOwnerReturned: Bool { UserDefaults.standard.liftAwayWhenOwnerReturned }
     static var phoneOverNetwork: Bool { UserDefaults.standard.bool(forKey: PrefKey.phoneOverNetwork) }
     static let defaultCurtainTitle = "LockCurtain 正在使用这台电脑"
     /// 老版本的英文默认值：存着的还是它，就当没改过（跟着新的默认走）
@@ -127,4 +131,5 @@ extension UserDefaults {
     @objc dynamic var curtainBackground: String? { string(forKey: PrefKey.curtainBackground) }
     @objc dynamic var antiPeepResponse: String? { string(forKey: PrefKey.antiPeepResponse) }
     @objc dynamic var awayWhenOwnerLeft: Int { integer(forKey: PrefKey.awayWhenOwnerLeft) }
+    @objc dynamic var liftAwayWhenOwnerReturned: Bool { bool(forKey: PrefKey.liftAwayWhenOwnerReturned) }
 }

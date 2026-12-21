@@ -228,6 +228,7 @@ final class NetworkGateway: @unchecked Sendable {
     var onCommand: (_ command: String, _ phoneID: UUID) -> Void = { _, _ in }
     var curtainClosed: () -> Bool = { false }
     var keepAwakeState: () -> (mode: PairingCrypto.KeepAwakeMode, endsAt: UInt64, appName: String) = { (.off, 0, "") }
+    var antiPeepState: () -> (mode: PairingCrypto.AntiPeepWireMode, pauseEndsAt: UInt64) = { (.unavailable, 0) }
     /// 认出一台手机 / 一台断了 / 名字变了
     var onPeersChanged: (() -> Void)?
     var onStatusChanged: (() -> Void)?
@@ -687,13 +688,15 @@ final class NetworkGateway: @unchecked Sendable {
         }
         let lower = command.lowercased()
         if lower == "ping" {
-            // 握手确认 / 重连时表明身份：把现在的幕布状态、保持唤醒状态告诉它
+            // 握手确认 / 重连时表明身份：把现在的幕布状态、保持唤醒与防偷窥状态告诉它
             if let state = authority.stateMessage(closed: curtainClosed(), for: phoneID) { send(state, to: c) }
             sendKeepAwake(to: c, phoneID: phoneID)
+            sendAntiPeep(to: c, phoneID: phoneID)
             return
         }
         onCommand(lower, phoneID)
         if lower.hasPrefix("awake:") { pushKeepAwake() }
+        if lower.hasPrefix("peep:") { pushAntiPeep() }
     }
 
     private func sendPoll(to c: Conn, phoneID: UUID) {
@@ -708,9 +711,22 @@ final class NetworkGateway: @unchecked Sendable {
         }
     }
 
+    private func sendAntiPeep(to c: Conn, phoneID: UUID) {
+        let s = antiPeepState()
+        if let m = authority.antiPeepStateMessage(mode: s.mode, pauseEndsAt: s.pauseEndsAt, for: phoneID) {
+            send(m, to: c)
+        }
+    }
+
     private func pushKeepAwake() {
         for c in conns.values where c.authenticated {
             if let id = c.phoneID { sendKeepAwake(to: c, phoneID: id) }
+        }
+    }
+
+    private func pushAntiPeep() {
+        for c in conns.values where c.authenticated {
+            if let id = c.phoneID { sendAntiPeep(to: c, phoneID: id) }
         }
     }
 
@@ -728,6 +744,11 @@ final class NetworkGateway: @unchecked Sendable {
     /// 保持唤醒状态变了：报给所有认过身份的网络手机
     func reportKeepAwake() {
         queue.async { [self] in pushKeepAwake() }
+    }
+
+    /// 视觉防偷窥状态变了：报给所有认过身份的网络手机
+    func reportAntiPeep() {
+        queue.async { [self] in pushAntiPeep() }
     }
 
     /// 在电脑上撤销了这台手机：把签名的撤销通知发给它的网络连接，发完断开

@@ -1,10 +1,10 @@
-// AntiPeepCoordinator.swift —— 防偷窥状态协调器（防抖、15 分钟临时暂停、按住 ⌃⌥ 临时看清、「这是我」、离开检测、手动联调）
+// AntiPeepCoordinator.swift —— 防偷窥状态协调器（防抖、15 分钟临时暂停、按住 ⌃⌥ 临时看清、「这是我」、离开与归来联动、手动联调）
 //
 // [INPUT]: 依赖 AntiPeepTypes.swift 中的 VisionGuardState / AntiPeepPolicy / AntiPeepOverlaySink
 // [OUTPUT]: 导出 AntiPeepScheduler、MainQueueAntiPeepScheduler、AntiPeepCoordinator
 // [POS]: 连接视觉检测引擎（VisionGuardSource）与遮挡层（OverlayController）的纯状态机层，
-//        通过可注入时钟与调度器实现毫秒级确定性单测
-// [PROTOCOL]: Update this header on change
+//        管理旁人模糊防抖、主人离开自动盖幕布、主人回来自动撤幕布，并通过可注入时钟与调度器实现毫秒级确定性单测
+// [PROTOCOL]: Update this header on change, then check GEMINI.md
 
 import Foundation
 
@@ -47,6 +47,8 @@ final class AntiPeepCoordinator {
     var onPresentationChange: ((AntiPeepPresentation) -> Void)?
     /// 主人离开镜头满 policy.awayWhenOwnerLeftAfter 秒时调用一次；主人再出现后重新计
     var onOwnerLeft: (() -> Void)?
+    /// 离开模式下检测到主人回到镜头前且无旁人注视时调用一次
+    var onOwnerReturned: (() -> Void)?
 
     private let now: () -> Date
     private let scheduler: AntiPeepScheduler
@@ -65,6 +67,19 @@ final class AntiPeepCoordinator {
     private var ownerConfirmedAt: Date?
     /// 本次离开是否已经触发过 onOwnerLeft
     private var ownerLeftFired = false
+    /// 逐帧追踪的主人连续不在场起始时刻（即使期间有旁人经过或坐下，也不中断离开计时）
+    private var ownerAbsentSince: Date?
+    /// 当前是否盖着离开模式幕布（由上层随 overlay.mode == .away 同步）
+    private(set) var isAwayCurtainActive = false
+    /// 是否已武装「主人回来自动撤幕布」（需先确认主人已离开镜头）
+    private(set) var isOwnerReturnArmed = false
+    /// 最近一次真实检测到主人在镜头前的时刻
+    private var lastOwnerPresentAt: Date?
+    /// 进入离开模式时主人仍在场：记录连续未见主人的起始时刻，满 ownerReturnDepartureGrace 后武装
+    private var awayOwnerAbsentSince: Date?
+    /// 武装后连续干净检测到主人的起始时刻与帧数
+    private var ownerReturnCandidateSince: Date?
+    private var ownerReturnConfirmCount = 0
 
     private var cancelEnterTimer: (() -> Void)?
     private var cancelExitTimer: (() -> Void)?
@@ -139,6 +154,9 @@ final class AntiPeepCoordinator {
         isEnabled = enabled
         if !enabled {
             cancelAllDebounceTimers()
+            cancelPauseTimer?()
+            cancelPauseTimer = nil
+            pausedUntil = nil
             manualOverride = false
             disengageShield()
             refreshPhaseAndPresentation()
@@ -239,10 +257,114 @@ final class AntiPeepCoordinator {
         manualOverride = false
         ownerConfirmedAt = nil
         ownerLeftFired = false
+        ownerAbsentSince = nil
+        lastOwnerPresentAt = nil
+        awayOwnerAbsentSince = nil
+        isOwnerReturnArmed = false
+        ownerReturnCandidateSince = nil
+        ownerReturnConfirmCount = 0
         temporaryClearHeld = false
         lastVisionState = .idle
         disengageShield()
         refreshPhaseAndPresentation()
+    }
+
+    // MARK: - 离开幕布与主人归来联动（与防偷窥提示/模糊解耦）
+
+    /// 同步离开模式幕布是否处于盖着的状态：
+    /// 若进入离开模式时主人已不在镜头前满 ownerReturnDepartureGrace（如自动离开或远程盖上），立即武装；
+    /// 若主人仍在屏幕前（刚手动点「盖上幕布」），等主人离开镜头满宽限期再武装，防止立刻被自己撤掉。
+    func setAwayCurtainActive(_ active: Bool) {
+        guard isAwayCurtainActive != active else { return }
+        isAwayCurtainActive = active
+        ownerReturnCandidateSince = nil
+        ownerReturnConfirmCount = 0
+        guard active else {
+            isOwnerReturnArmed = false
+            awayOwnerAbsentSince = nil
+            return
+        }
+        let current = now()
+        let alreadyAway: Bool
+        if let seen = lastOwnerPresentAt {
+            alreadyAway = current.timeIntervalSince(seen) >= policy.ownerReturnDepartureGrace
+        } else if case .ownerAbsent = lastVisionState {
+            alreadyAway = true
+        } else {
+            alreadyAway = false
+        }
+        isOwnerReturnArmed = alreadyAway
+        awayOwnerAbsentSince = alreadyAway ? nil : (lastOwnerPresentAt == nil ? current : nil)
+    }
+
+    /// 消费视觉引擎逐帧输出的主人在场与旁人威胁信号，独立驱动：
+    /// 1) 主人离开满 awayWhenOwnerLeftAfter 自动盖上离开幕布（即使防偷窥关闭/暂停、或期间有旁人经过仍照常计时）
+    /// 2) 离开模式下主人回到镜头前且无旁人注视时自动撤下离开幕布（与防偷窥开关/暂停解耦）
+    func handleOwnerPresence(ownerPresent: Bool, hasThreat: Bool) {
+        expirePauseIfNeeded()
+        let current = now()
+        if ownerPresent {
+            lastOwnerPresentAt = current
+            ownerAbsentSince = nil
+            ownerLeftFired = false
+        } else {
+            if ownerAbsentSince == nil {
+                ownerAbsentSince = current
+            }
+            if !ownerLeftFired, !isAwayCurtainActive,
+               let threshold = policy.awayWhenOwnerLeftAfter,
+               let since = ownerAbsentSince,
+               current.timeIntervalSince(since) >= threshold {
+                ownerLeftFired = true
+                onOwnerLeft?()
+            }
+        }
+
+        guard isAwayCurtainActive else {
+            ownerReturnCandidateSince = nil
+            ownerReturnConfirmCount = 0
+            return
+        }
+
+        // 未武装时：必须连续未检测到主人满 ownerReturnDepartureGrace 才武装
+        if !isOwnerReturnArmed {
+            if ownerPresent {
+                awayOwnerAbsentSince = nil
+            } else if let since = awayOwnerAbsentSince {
+                if current.timeIntervalSince(since) >= policy.ownerReturnDepartureGrace {
+                    isOwnerReturnArmed = true
+                    awayOwnerAbsentSince = nil
+                }
+            } else {
+                awayOwnerAbsentSince = current
+            }
+            return
+        }
+
+        // 已武装：独立于防偷窥开关与暂停，只要打开自动撤下且主人干净在场（无旁人威胁/待复核）即累计确认
+        guard policy.liftAwayWhenOwnerReturned, ownerPresent, !hasThreat else {
+            ownerReturnCandidateSince = nil
+            ownerReturnConfirmCount = 0
+            return
+        }
+
+        if ownerReturnCandidateSince == nil {
+            ownerReturnCandidateSince = current
+        }
+        ownerReturnConfirmCount += 1
+
+        let requiredFrames = max(1, policy.ownerReturnConfirmFrames)
+        let elapsed = ownerReturnCandidateSince.map { current.timeIntervalSince($0) } ?? 0
+        guard ownerReturnConfirmCount >= requiredFrames,
+              elapsed >= policy.ownerReturnConfirmDuration else {
+            return
+        }
+
+        isOwnerReturnArmed = false
+        ownerReturnCandidateSince = nil
+        ownerReturnConfirmCount = 0
+        ownerLeftFired = false
+        onOwnerReturned?()
     }
 
     // MARK: - 视觉状态机核心
@@ -253,13 +375,23 @@ final class AntiPeepCoordinator {
         evaluateCurrentVisionState()
     }
 
-    /// 离开检测：主人离开满设定时长触发一次；主人重新出现（ownerClear）才重新计
+    private func expirePauseIfNeeded() {
+        if let deadline = pausedUntil, now() >= deadline {
+            cancelPauseTimer?()
+            cancelPauseTimer = nil
+            pausedUntil = nil
+        }
+    }
+
+    /// 离开检测兜底（仅推送 VisionGuardState 而不推逐帧信号时生效）：与防偷窥开关/暂停解耦
     private func trackOwnerLeft(_ state: VisionGuardState) {
         switch state {
         case .ownerClear:
-            ownerLeftFired = false
+            if ownerAbsentSince == nil {
+                ownerLeftFired = false
+            }
         case .ownerAbsent(let duration):
-            guard !ownerLeftFired, isEnabled, !isPaused,
+            guard !ownerLeftFired, !isAwayCurtainActive,
                   let threshold = policy.awayWhenOwnerLeftAfter, duration >= threshold else { return }
             ownerLeftFired = true
             onOwnerLeft?()
@@ -270,11 +402,7 @@ final class AntiPeepCoordinator {
 
     private func evaluateCurrentVisionState() {
         // 过期暂停惰性收口（防止外部时钟快进但调度器尚未触发的边缘情况）
-        if let deadline = pausedUntil, now() >= deadline {
-            cancelPauseTimer?()
-            cancelPauseTimer = nil
-            pausedUntil = nil
-        }
+        expirePauseIfNeeded()
 
         guard !manualOverride else {
             refreshPhaseAndPresentation()
@@ -472,6 +600,9 @@ final class AntiPeepCoordinator {
             "paused": isPaused,
             "pauseRemainingSeconds": Int(remainingPauseSeconds.rounded()),
             "statusText": presentation.statusText,
+            "awayWhenOwnerLeftSeconds": policy.awayWhenOwnerLeftAfter.map { Int($0.rounded()) } ?? 0,
+            "liftAwayWhenOwnerReturned": policy.liftAwayWhenOwnerReturned,
+            "ownerReturnArmed": isOwnerReturnArmed,
         ]
     }
 }

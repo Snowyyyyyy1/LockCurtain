@@ -105,6 +105,39 @@ enum KeepAwakeChoice: String, CaseIterable, Sendable {
     }
 }
 
+/// 视觉防偷窥：电脑报来的状态（协议扩展 0x10）。手机只显示，不自己算。
+enum AntiPeepState: Equatable, Sendable {
+    /// Mac 未录入面容或未安装模型
+    case unavailable
+    case off
+    case monitoring
+    /// 临时暂停中，到 endsAt 自动恢复
+    case paused(until: Date)
+    /// 正在防窥保护中（检测到旁人）
+    case shielding
+
+    init?(mode: UInt8, pauseEndsAt: UInt64) {
+        switch mode {
+        case 0: self = .unavailable
+        case 1: self = .off
+        case 2: self = .monitoring
+        case 3: self = .paused(until: Date(timeIntervalSince1970: TimeInterval(pauseEndsAt)))
+        case 4: self = .shielding
+        default: return nil
+        }
+    }
+}
+
+/// 手机端可发的防偷窥控制命令
+enum AntiPeepChoice: String, CaseIterable, Sendable {
+    case on
+    case off
+    case pause
+    case resume
+
+    var command: String { "peep:" + rawValue }
+}
+
 /// Result of one 「现在撤下」 request, as reported (signed) by the Mac.
 enum LiftOutcome: Equatable, Sendable {
     case lifted
@@ -163,6 +196,8 @@ struct CurtainSnapshot: Equatable, Sendable {
     var phoneLiftCount: Int = 0
     /// 电脑报来的保持唤醒状态；nil = 这次还没报过（老电脑不报：手机那一行就是「—」、点不动）
     var keepAwake: KeepAwakeState?
+    /// 电脑报来的视觉防偷窥状态；nil = 老电脑不报（手机不显示这一行）
+    var antiPeep: AntiPeepState?
     /// Which road `connection == .connected` is on; nil when not connected
     var path: LinkPath?
     var networkStatus: NetworkStatus = .none
@@ -200,6 +235,9 @@ protocol CurtainLink: AnyObject {
     /// 新的状态随后由电脑的 KeepAwakeState 报回来，界面只照那个显示。
     func setKeepAwake(_ choice: KeepAwakeChoice) async -> Bool
 
+    /// 视觉防偷窥：发签名命令 peep:on|off|pause|resume，等电脑签收
+    func setAntiPeep(_ choice: AntiPeepChoice) async -> Bool
+
     /// 用户在设置里把「走近撤下」重新打开时通知链路：若幕布盖着且蓝牙连着，立刻催一次 Poll 让电脑恢复自动轮询
     func notifyLiftOnApproachEnabled()
 
@@ -209,6 +247,7 @@ protocol CurtainLink: AnyObject {
 }
 
 extension CurtainLink {
+    func setAntiPeep(_ choice: AntiPeepChoice) async -> Bool { false }
     func notifyLiftOnApproachEnabled() {}
     func prepareLift() {}
     func cancelPreparedLift() {}

@@ -61,6 +61,9 @@ final class AntiPeepHUD {
 
     private init() {}
 
+    /// 强 ease-out 曲线：入场与退场都立刻响应，不拖泥带水
+    private static let easeOutCurve = CAMediaTimingFunction(controlPoints: 0.23, 1.0, 0.32, 1.0)
+
     /// 在主屏顶部刘海/菜单栏下方弹出轻量胶囊提示，自动淡出；连续调用会平滑替换文案并重置计时
     func show(
         _ style: AntiPeepHUDStyle,
@@ -87,25 +90,38 @@ final class AntiPeepHUD {
         let fittingSize = pill.fittingContentSize()
         let screen = NSScreen.screens.first ?? NSScreen.main
         let targetOrigin = Self.topCenterOrigin(for: fittingSize, on: screen)
+        let targetFrame = NSRect(origin: targetOrigin, size: fittingSize)
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
 
         let alreadyVisible = panel.isVisible && panel.alphaValue > 0.05
-        if alreadyVisible || reduceMotion {
-            panel.setFrame(NSRect(origin: targetOrigin, size: fittingSize), display: true)
+        if reduceMotion {
+            pill.setScale(1.0, animated: false)
+            panel.setFrame(targetFrame, display: true)
             panel.alphaValue = 1
             panel.orderFrontRegardless()
+        } else if alreadyVisible {
+            pill.setScale(1.0, animated: false)
+            panel.orderFrontRegardless()
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.16
+                ctx.timingFunction = Self.easeOutCurve
+                panel.animator().alphaValue = 1
+                panel.animator().setFrame(targetFrame, display: true)
+            }
         } else {
-            let startOrigin = NSPoint(x: targetOrigin.x, y: targetOrigin.y + 8)
+            let startOrigin = NSPoint(x: targetOrigin.x, y: targetOrigin.y + 6)
             panel.setFrame(NSRect(origin: startOrigin, size: fittingSize), display: true)
             panel.alphaValue = 0
+            pill.setScale(0.96, animated: false)
             panel.orderFrontRegardless()
 
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.18
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                ctx.timingFunction = Self.easeOutCurve
                 panel.animator().alphaValue = 1
                 panel.animator().setFrameOrigin(targetOrigin)
             }
+            pill.setScale(1.0, animated: true, duration: 0.18, timing: Self.easeOutCurve)
         }
 
         let work = DispatchWorkItem { [weak self] in
@@ -133,14 +149,18 @@ final class AntiPeepHUD {
             panel.orderOut(nil)
             return
         }
+        let exitOrigin = NSPoint(x: panel.frame.origin.x, y: panel.frame.origin.y + 4)
+        pillView?.setScale(0.97, animated: true, duration: 0.14, timing: Self.easeOutCurve)
         NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.25
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            ctx.duration = 0.14
+            ctx.timingFunction = Self.easeOutCurve
             panel.animator().alphaValue = 0
+            panel.animator().setFrameOrigin(exitOrigin)
         }, completionHandler: { [weak self, weak panel] in
             Task { @MainActor in
                 guard let self, self.generation == expectedGeneration else { return }
                 panel?.orderOut(nil)
+                self.pillView?.setScale(1.0, animated: false)
             }
         })
     }
@@ -278,6 +298,34 @@ private final class HUDCapsuleView: NSView {
     override func layout() {
         super.layout()
         effectView.layer?.cornerRadius = bounds.height / 2
+    }
+
+    /// 围绕胶囊中心做轻微缩放（0.96 -> 1.0），不依赖 anchorPoint 偏移以免破坏 Auto Layout
+    func setScale(_ scale: CGFloat, animated: Bool, duration: TimeInterval = 0.16, timing: CAMediaTimingFunction? = nil) {
+        guard let layer = effectView.layer else { return }
+        let midX = effectView.bounds.midX
+        let midY = effectView.bounds.midY
+        var t = CATransform3DIdentity
+        if scale != 1.0 {
+            t = CATransform3DTranslate(t, midX, midY, 0)
+            t = CATransform3DScale(t, scale, scale, 1)
+            t = CATransform3DTranslate(t, -midX, -midY, 0)
+        }
+        if animated {
+            let anim = CABasicAnimation(keyPath: "transform")
+            anim.fromValue = layer.presentation()?.transform ?? layer.transform
+            anim.toValue = t
+            anim.duration = duration
+            anim.timingFunction = timing ?? CAMediaTimingFunction(name: .easeOut)
+            layer.transform = t
+            layer.add(anim, forKey: "hudScale")
+        } else {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.removeAnimation(forKey: "hudScale")
+            layer.transform = t
+            CATransaction.commit()
+        }
     }
 
     func configure(symbolName: String, tint: NSColor, title: String, detail: String?) {

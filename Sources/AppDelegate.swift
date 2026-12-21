@@ -43,6 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         preview: { [overlay] in overlay.togglePreview() },
         openPairing: { [weak self] in self?.pairingWindow.show() },
         openPhonePage: { [weak self] in self?.settings.show(.phone) },
+        openAntiPeepSettings: { [weak self] in self?.settings.show(.antiPeep) },
         openSettings: { [weak self] in self?.settings.show() },
         toggleAntiPeep: { [weak self] wantOn in self?.setVisionGuardEnabled(wantOn) },
         enrollPrimary: { [weak self] in self?.openEnrollWindow(role: .primary) },
@@ -50,20 +51,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         togglePauseAntiPeep: { [weak self] in self?.togglePauseAntiPeep() },
         toggleDebugMonitor: { [weak self] in self?.toggleDebugMonitor() },
         snapshotAntiPeep: { [weak self] in
-            self?.makeAntiPeepPanelSnapshot() ?? AntiPeepPanelSnapshot(
-                isGuardWanted: false, isCameraRunning: false, isSuspendedBySystem: false,
-                isEnrolling: false, enrollingProgress: "", hasTemplates: false, templateCount: 0, learnedUpdateCount: 0,
-                isPaused: false, pauseRemainingMinutes: 0, manualOverride: false,
-                phase: .disabled, visionState: .idle, faceCount: 0, threatCount: 0,
-                ownerPresent: false, bestOwnerScore: nil, ownerThreshold: 0.42,
-                processingMs: nil, lastError: nil, isDebugWindowOpen: false
-            )
+            self?.makeAntiPeepPanelSnapshot() ?? Self.emptyAntiPeepSnapshot
         }), keepAwake: keepAwake, pairing: pairing)
     private let overlay = OverlayController()
-    let antiPeep = AntiPeepCoordinator()
+    /// 防偷窥保护（旁人模糊/调暗/提醒）默认关闭，与「离开自动盖上 / 回来自动撤下」解耦
+    let antiPeep = AntiPeepCoordinator(isEnabled: false)
     let visionGuard = VisionGuardAdapter()
+    private enum EnrollFollowUp { case none, enablePeepShield, syncPresence }
+    private var enrollFollowUp: EnrollFollowUp = .none
     private lazy var faceEnrollWindow = FaceEnrollWindowController(visionGuard: visionGuard) { [weak self] in
-        self?.setVisionGuardEnabled(true)
+        guard let self else { return }
+        let followUp = self.enrollFollowUp
+        self.enrollFollowUp = .none
+        switch followUp {
+        case .enablePeepShield:
+            self.setVisionGuardEnabled(true)
+        case .syncPresence:
+            self.syncVisionCamera(requestPermission: true, showErrorHUD: true)
+        case .none:
+            self.syncVisionCamera(requestPermission: false)
+        }
     }
     private lazy var debugMonitor = VisionDebugMonitorController(
         visionGuard: visionGuard,
@@ -91,12 +98,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return hotKey.register(combo)
         },
         suspendAwayHotKey: { [hotKey] paused in hotKey.register(paused ? nil : Prefs.awayHotKey) }),
+        antiPeepActions: AntiPeepSettingsActions(
+            snapshot: { [weak self] in self?.makeAntiPeepPanelSnapshot() ?? Self.emptyAntiPeepSnapshot },
+            toggleGuard: { [weak self] on in self?.setVisionGuardEnabled(on) },
+            togglePause: { [weak self] in self?.togglePauseAntiPeep() },
+            enrollPrimary: { [weak self] in self?.openEnrollWindow(role: .primary) },
+            enrollAlternate: { [weak self] in self?.openEnrollWindow(role: .alternate) },
+            resetLearned: { [weak self] in self?.resetLearnedFaces() },
+            clearTemplates: { [weak self] in self?.clearOwnerTemplates() },
+            toggleDebugMonitor: { [weak self] in self?.toggleDebugMonitor() }
+        ),
         pairing: pairing, keepAwake: keepAwake)
     /// 盖上幕布的全局快捷键（设置里录，默认没有）
     private let hotKey = GlobalHotKey()
     private lazy var startGuide = StartGuideController(pairing: pairing) { [weak self] in self?.pairingWindow.show() }
     /// N2 的提示框正开着：手机连发几次 away 也只弹一个
     private var missingAXAlertShowing = false
+    /// 上一次报给手机的防偷窥状态：只在实际变化时推送，避免频繁发 BLE 包
+    private var lastReportedAntiPeep: (mode: PairingCrypto.AntiPeepWireMode, pauseEndsAt: UInt64)?
 
     func applicationDidFinishLaunching(_ note: Notification) {
         NSLog("LockCurtain launched")
@@ -135,6 +154,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                         detail: "点击菜单栏图标操作", symbolName: "checkmark.circle")
             }
             overlay.onModeChange = { [weak self] mode in
+                self?.antiPeep.setAwayCurtainActive(mode == .away)
+                self?.syncVisionCamera(requestPermission: false)
                 self?.updateStatusIcon()
                 if mode == nil { Updater.shared.curtainHidden() }
                 // 幕布开关状态同步给已连上的手机（防偷窥实时模糊不锁机，不作为离开幕布上报）
@@ -155,18 +176,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 NSLog("anti-peep: 主人离开镜头，进入离开模式")
                 self.overlay.enterAway()
             }
+            // 离开模式下检测到主人回到镜头前且周围无旁人注视：自动撤下离开幕布
+            antiPeep.onOwnerReturned = { [weak self] in
+                guard let self, self.overlay.mode == .away else { return }
+                NSLog("anti-peep: 检测到主人回来，自动撤下离开幕布")
+                self.overlay.liftForOwnerReturn()
+                AntiPeepHUD.shared.show(
+                    .success,
+                    title: "欢迎回来，已自动撤下幕布",
+                    symbolName: "person.crop.circle.badge.checkmark"
+                )
+            }
             antiPeep.onPhaseChange = { [weak self] _ in
                 self?.updateStatusIcon()
                 self?.debugMonitor.refreshIfOpen()
+                self?.reportAntiPeepIfChanged()
             }
             antiPeep.attach(source: visionGuard)
             visionGuard.onStatusUpdate = { [weak self] in
                 self?.updateStatusIcon()
                 self?.debugMonitor.refreshIfOpen()
+                self?.reportAntiPeepIfChanged()
             }
-            // 遮罩上的机械眼、魔瞳盯镜头前的人：只借用防偷窥已经开着的摄像头，不为它另开
+            // 遮罩上的机械眼、魔瞳盯镜头前的人，并向协调器同步逐帧主人在场信号（用于「主人回来自动撤幕布」）
             visionGuard.onFrame = { [weak self] diag in
-                if FaceGaze.shared.update(faces: diag.faces.map(\.boundingBox)) { self?.overlay.wakeArt() }
+                guard let self else { return }
+                if FaceGaze.shared.update(faces: diag.faces.map(\.boundingBox)) { self.overlay.wakeArt() }
+                let hasThreat = diag.activeThreatCount > 0
+                    || diag.state.isPeepingConfirmed
+                    || diag.state.isPeepingSuspected
+                    || diag.faces.contains { $0.disposition == .verifying }
+                self.antiPeep.handleOwnerPresence(ownerPresent: diag.ownerPresent, hasThreat: hasThreat)
             }
             visionGuard.watchSystemLifecycle()
             overlay.preparePeekingPool()
@@ -178,6 +218,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // 保持唤醒：手机能开关，Mac 上不管谁改了都报给连着的手机（手机命令处理中不报，处理完统一报一次）
             pairing.onKeepAwake = { [keepAwake] cmd in keepAwake.apply(phoneCommand: cmd) }
             pairing.keepAwakeState = { [keepAwake] in keepAwake.wireState }
+            pairing.antiPeepState = { [weak self] in self?.currentAntiPeepWireState() ?? (.unavailable, 0) }
+            pairing.onAntiPeep = { [weak self] cmd in self?.handlePhoneAntiPeepCommand(cmd) }
             keepAwake.onChange = { [weak self] in
                 guard let self else { return }
                 self.updateStatusIcon()
@@ -210,9 +252,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     DispatchQueue.main.async { self?.applyAntiPeepPrefs() }
                 },
                 UserDefaults.standard.observe(\.awayWhenOwnerLeft) { [weak self] _, _ in
-                    DispatchQueue.main.async { self?.applyAntiPeepPrefs() }
+                    DispatchQueue.main.async { self?.handlePresencePrefChanged() }
+                },
+                UserDefaults.standard.observe(\.liftAwayWhenOwnerReturned) { [weak self] _, _ in
+                    DispatchQueue.main.async { self?.handlePresencePrefChanged() }
                 },
             ]
+            // 若用户已开启「看不到你时自动盖上幕布」且已有模板与相机权限，启动时自动进入在场监测（不弹窗打扰）
+            syncVisionCamera(requestPermission: false)
             NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
                                                    object: nil, queue: .main) { _ in
                 MainActor.assumeIsolated { Self.prewarmCurtainBackground() }
@@ -280,6 +327,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "clear-owner":
             switch visionGuard.clearOwnerTemplates() {
             case .success:
+                antiPeep.setEnabled(false)
                 if !antiPeep.manualOverride { antiPeep.reset() }
                 return await statusWithAntiPeep()
             case .failure(let error):
@@ -329,9 +377,80 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for (k, v) in visionGuard.statusDictionary() {
             combined[k] = v
         }
+        combined["peepShieldEnabled"] = antiPeep.isEnabled
+        combined["presenceAutomationEnabled"] = isPresenceAutomationEnabled
         combined["debugWindowOpen"] = debugMonitor.isOpen
         reply["antiPeep"] = combined
         return reply
+    }
+
+    private static let emptyAntiPeepSnapshot = AntiPeepPanelSnapshot(
+        isPeepShieldEnabled: false,
+        isGuardWanted: false, isCameraRunning: false, isSuspendedBySystem: false,
+        isEnrolling: false, enrollingProgress: "", hasTemplates: false, templateCount: 0,
+        learnedTemplateCount: 0, learnedUpdateCount: 0,
+        isModelAvailable: false, modelPath: VisionGuardAdapter.userModelURL.path,
+        isPaused: false, pauseRemainingMinutes: 0, manualOverride: false,
+        phase: .disabled, visionState: .idle, faceCount: 0, threatCount: 0,
+        ownerPresent: false, bestOwnerScore: nil, ownerThreshold: 0.42,
+        processingMs: nil, lastError: nil, isDebugWindowOpen: false
+    )
+
+    private func currentAntiPeepWireState() -> (mode: PairingCrypto.AntiPeepWireMode, pauseEndsAt: UInt64) {
+        guard visionGuard.hasTemplates, visionGuard.isModelAvailable else {
+            return (.unavailable, 0)
+        }
+        if overlay.mode == .peeking || antiPeep.phase == .shielding {
+            return (.shielding, 0)
+        }
+        if antiPeep.isEnabled && antiPeep.isPaused {
+            let endsAt = UInt64(max(0, Date().timeIntervalSince1970 + antiPeep.remainingPauseSeconds).rounded())
+            return (.paused, endsAt)
+        }
+        if antiPeep.isEnabled {
+            return (.monitoring, 0)
+        }
+        return (.off, 0)
+    }
+
+    private func reportAntiPeepIfChanged() {
+        let next = currentAntiPeepWireState()
+        if let prev = lastReportedAntiPeep, prev.mode == next.mode,
+           abs(Int64(prev.pauseEndsAt) - Int64(next.pauseEndsAt)) <= 2 {
+            return
+        }
+        lastReportedAntiPeep = next
+        pairing.reportAntiPeep()
+    }
+
+    private func handlePhoneAntiPeepCommand(_ cmd: String) {
+        switch cmd {
+        case "peep:on":
+            guard visionGuard.hasTemplates, visionGuard.isModelAvailable else {
+                pairing.reportAntiPeep()
+                return
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                _ = await self.enableVisionGuard()
+                self.lastReportedAntiPeep = nil
+                self.reportAntiPeepIfChanged()
+            }
+        case "peep:off":
+            disableVisionGuard()
+            lastReportedAntiPeep = nil
+            reportAntiPeepIfChanged()
+        case "peep:pause":
+            if antiPeep.isEnabled { pauseAntiPeep15m() }
+            lastReportedAntiPeep = nil
+            reportAntiPeepIfChanged()
+        case "peep:resume":
+            if antiPeep.isPaused { resumeAntiPeep() }
+            lastReportedAntiPeep = nil
+            reportAntiPeepIfChanged()
+        default:
+            break
+        }
     }
 
     private func makeAntiPeepPanelSnapshot() -> AntiPeepPanelSnapshot {
@@ -340,6 +459,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ? max(1, Int((antiPeep.remainingPauseSeconds / 60).rounded(.up)))
             : 0
         return AntiPeepPanelSnapshot(
+            isPeepShieldEnabled: antiPeep.isEnabled,
             isGuardWanted: visionGuard.isGuardWanted,
             isCameraRunning: visionGuard.isCameraRunning,
             isSuspendedBySystem: visionGuard.isSuspendedBySystem,
@@ -347,7 +467,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             enrollingProgress: visionGuard.enrollingProgress,
             hasTemplates: visionGuard.hasTemplates,
             templateCount: visionGuard.templateCount,
+            learnedTemplateCount: visionGuard.learnedTemplateCount,
             learnedUpdateCount: visionGuard.learnedUpdateCount,
+            isModelAvailable: visionGuard.isModelAvailable,
+            modelPath: visionGuard.modelURL?.path ?? VisionGuardAdapter.userModelURL.path,
             isPaused: antiPeep.isPaused,
             pauseRemainingMinutes: pauseMins,
             manualOverride: antiPeep.manualOverride,
@@ -378,54 +501,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem?.isVisible = Prefs.showMenuBarIcon
     }
 
-    /// 菜单栏动态图标：防窥模糊中 > 其他遮罩 > 疑似旁人 > 防偷窥暂停 > 防偷窥监控中 > 休眠待机 > 保持唤醒 > 平时
+    /// 菜单栏动态图标：全部统一在初代 Mac 轮廓内表达语义态
+    /// 优先级：防窥模糊中 > 其他遮罩 > 疑似旁人（仅防偷窥开启时）> 防偷窥暂停 > 监控中（防偷窥/在场监测）> 休眠待机 > 保持唤醒 > 平时
     private func updateStatusIcon() {
-        let (img, isTemplate, tooltip): (NSImage?, Bool, String)
+        let (img, tooltip): (NSImage, String)
 
         if overlay.mode == .peeking || antiPeep.phase == .shielding {
-            let cfg = NSImage.SymbolConfiguration(paletteColors: [.systemRed])
-            img = NSImage(systemSymbolName: "eye.slash.fill", accessibilityDescription: "防窥模糊中")?
-                .withSymbolConfiguration(cfg)
-            isTemplate = false
+            img = MenuBarGlyph.shielding
             tooltip = "LockCurtain · 防窥模糊中"
         } else if overlay.mode != nil {
             img = MenuBarGlyph.locked
-            isTemplate = true
             tooltip = "LockCurtain · 幕布已盖上"
-        } else if visionGuard.isGuardWanted && antiPeep.isPaused {
-            img = NSImage(systemSymbolName: "pause.circle.fill", accessibilityDescription: "防偷窥暂停中")
-            isTemplate = true
+        } else if antiPeep.isEnabled && antiPeep.isPaused {
+            img = MenuBarGlyph.guardPaused
             tooltip = "LockCurtain · 防偷窥暂停中"
-        } else if visionGuard.isGuardWanted && visionGuard.isCameraRunning && visionGuard.state.isPeepingSuspected {
-            let cfg = NSImage.SymbolConfiguration(paletteColors: [.systemOrange])
-            let base = NSImage(systemSymbolName: "eye.trianglebadge.exclamationmark", accessibilityDescription: "疑似旁人注视")
-                ?? NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "疑似旁人注视")
-            img = base?.withSymbolConfiguration(cfg)
-            isTemplate = false
+        } else if antiPeep.isEnabled && visionGuard.isCameraRunning && visionGuard.state.isPeepingSuspected {
+            img = MenuBarGlyph.suspected
             tooltip = "LockCurtain · 疑似旁人注视"
         } else if visionGuard.isGuardWanted && visionGuard.isCameraRunning {
-            let cfg = NSImage.SymbolConfiguration(paletteColors: [.systemGreen])
-            img = NSImage(systemSymbolName: "eye.fill", accessibilityDescription: "视觉防偷窥监控中")?
-                .withSymbolConfiguration(cfg)
-            isTemplate = false
-            tooltip = "LockCurtain · 视觉防偷窥监控中"
+            img = MenuBarGlyph.guarding
+            tooltip = antiPeep.isEnabled
+                ? "LockCurtain · 视觉防偷窥监控中"
+                : "LockCurtain · 主人在场监测中"
         } else if visionGuard.isGuardWanted && visionGuard.isSuspendedBySystem {
-            img = NSImage(systemSymbolName: "eye", accessibilityDescription: "防偷窥休眠待机")
-            isTemplate = true
-            tooltip = "LockCurtain · 防偷窥休眠待机"
+            img = MenuBarGlyph.guardStandby
+            tooltip = antiPeep.isEnabled
+                ? "LockCurtain · 防偷窥休眠待机"
+                : "LockCurtain · 在场监测休眠待机"
         } else if keepAwake.isOn {
-            img = NSImage(systemSymbolName: "cup.and.saucer.fill", accessibilityDescription: "保持唤醒中")
-            isTemplate = true
+            img = MenuBarGlyph.keepAwake
             tooltip = "LockCurtain · 保持唤醒中"
         } else {
             img = MenuBarGlyph.idle
-            isTemplate = true
             tooltip = "LockCurtain"
         }
 
-        img?.isTemplate = isTemplate
         statusItem?.button?.image = img
-        statusItem?.button?.title = img == nil ? "🌙" : ""
+        statusItem?.button?.title = ""
         statusItem?.button?.toolTip = tooltip
     }
 
@@ -642,21 +754,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let visionSummary: String
         if visionGuard.isEnrolling {
-            visionSummary = "视觉防偷窥 · \(visionGuard.enrollingProgress)"
-        } else if visionGuard.isGuardWanted && visionGuard.isSuspendedBySystem {
-            visionSummary = "视觉防偷窥 · 锁屏/休眠已停机"
-        } else if visionGuard.isGuardWanted {
-            visionSummary = "视觉防偷窥 · 监测中（\(visionGuard.templateCount) 个模板）"
+            visionSummary = "视觉感知 · \(visionGuard.enrollingProgress)"
+        } else if antiPeep.isEnabled && visionGuard.isSuspendedBySystem {
+            visionSummary = "防偷窥保护 · 锁屏/休眠已停机"
+        } else if antiPeep.isEnabled {
+            visionSummary = "防偷窥保护 · 监测中（\(visionGuard.templateCount) 个模板）"
+        } else if visionGuard.isGuardWanted && isPresenceAutomationEnabled {
+            visionSummary = "防偷窥已关 · 在场自动幕布运行中"
         } else if visionGuard.hasTemplates {
-            visionSummary = "视觉防偷窥 · 已关闭（\(visionGuard.templateCount) 个模板）"
+            visionSummary = "防偷窥保护 · 已关闭（\(visionGuard.templateCount) 个模板）"
         } else {
-            visionSummary = "视觉防偷窥 · 未录入面容"
+            visionSummary = "防偷窥保护 · 未录入面容"
         }
         _ = add(visionSummary, nil, enabled: false)
 
-        let guardToggleTitle = visionGuard.isGuardWanted ? "关闭视觉防偷窥" : "开启视觉防偷窥"
+        let guardToggleTitle = antiPeep.isEnabled ? "关闭防偷窥保护" : "开启防偷窥保护"
         let guardItem = add(guardToggleTitle, #selector(toggleVisionGuard), enabled: !visionGuard.isEnrolling)
-        guardItem.state = visionGuard.isGuardWanted ? .on : .off
+        guardItem.state = antiPeep.isEnabled ? .on : .off
 
         _ = add("录入主人面容（正面）", #selector(enrollOwnerPrimary), enabled: !visionGuard.isEnrolling)
         _ = add("追加面容模板（如戴眼镜）", #selector(enrollOwnerAlternate), enabled: !visionGuard.isEnrolling && visionGuard.hasTemplates)
@@ -671,7 +785,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let mins = max(1, Int((antiPeep.remainingPauseSeconds / 60).rounded(.up)))
             _ = add("恢复防偷窥（剩余约 \(mins) 分钟）", #selector(resumeAntiPeep))
         } else {
-            _ = add("暂停防偷窥 15 分钟", #selector(pauseAntiPeep15m))
+            _ = add("暂停防偷窥 15 分钟", #selector(pauseAntiPeep15m), enabled: antiPeep.isEnabled)
         }
         menu.addItem(.separator())
 
@@ -782,8 +896,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
     }
 
+    /// 「离开自动盖上」或「回来自动撤下」任一打开
+    private var isPresenceAutomationEnabled: Bool {
+        Prefs.awayWhenOwnerLeft != nil || Prefs.liftAwayWhenOwnerReturned
+    }
+
+    /// 在场自动化此刻是否需要摄像头运行：
+    /// 「离开自动盖上」平时就需要监测；仅开「回来自动撤下」时只在离开模式下按需启动，平时不开摄像头
+    private var needsCameraForPresence: Bool {
+        Prefs.awayWhenOwnerLeft != nil || (Prefs.liftAwayWhenOwnerReturned && overlay.mode == .away)
+    }
+
+    /// 任一视觉消费方（防偷窥保护 / 在场自动幕布）需要摄像头
+    private var needsVisionCamera: Bool {
+        antiPeep.isEnabled || needsCameraForPresence
+    }
+
     @objc private func toggleVisionGuard() {
-        setVisionGuardEnabled(!visionGuard.isGuardWanted)
+        setVisionGuardEnabled(!antiPeep.isEnabled)
     }
 
     private func setVisionGuardEnabled(_ enabled: Bool) {
@@ -793,16 +923,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if !visionGuard.hasTemplates {
             AntiPeepHUD.shared.show(.warning, title: "请先录入主人面容", detail: "已为你打开可视化面容录入窗口")
-            openEnrollWindow(role: .primary)
+            openEnrollWindow(role: .primary, followUp: .enablePeepShield)
             return
         }
         Task { @MainActor [weak self] in
             guard let self, let error = await self.enableVisionGuard() else { return }
-            self.showVisionGuardAlert(title: "无法开启视觉防偷窥", error: error)
+            self.showVisionGuardAlert(title: "无法开启防偷窥保护", error: error)
         }
     }
 
-    /// 开启视觉防偷窥（菜单与 socket 共用）：成功时解除暂停并提示，失败时提示并返回错误
+    /// 开启防偷窥保护（与「离开自动盖上 / 回来自动撤下」解耦，按需共享同一摄像头管线）
     private func enableVisionGuard() async -> Error? {
         if !visionGuard.isModelAvailable {
             let error = VisionGuardAdapterError.modelMissing(
@@ -811,27 +941,99 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             AntiPeepHUD.shared.show(.error, title: "缺少人脸识别模型", detail: error.localizedDescription)
             return error
         }
-        switch await visionGuard.enableGuard(requestPermission: true) {
-        case .success:
-            if antiPeep.isPaused { antiPeep.resume() }
-            AntiPeepHUD.shared.show(
-                .success,
-                title: "视觉防偷窥已开启",
-                detail: "本地实时监控中（共 \(visionGuard.templateCount) 条模板）",
-                symbolName: "eye.fill"
-            )
-            return nil
-        case .failure(let error):
-            AntiPeepHUD.shared.show(.error, title: "无法开启视觉防偷窥", detail: error.localizedDescription)
-            return error
+        if !visionGuard.isGuardWanted {
+            switch await visionGuard.enableGuard(requestPermission: true) {
+            case .success:
+                break
+            case .failure(let error):
+                AntiPeepHUD.shared.show(.error, title: "无法开启防偷窥保护", detail: error.localizedDescription)
+                return error
+            }
+        }
+        antiPeep.setEnabled(true)
+        if antiPeep.isPaused { antiPeep.resume() }
+        updateStatusIcon()
+        reportAntiPeepIfChanged()
+        AntiPeepHUD.shared.show(
+            .success,
+            title: "防偷窥保护已开启",
+            detail: "本地实时监控中（共 \(visionGuard.templateCount) 条模板）",
+            symbolName: "eye.fill"
+        )
+        return nil
+    }
+
+    /// 关闭防偷窥保护：若在场自动幕布仍需摄像头，摄像头保持静默运行而不触发防偷窥模糊/提醒
+    private func disableVisionGuard() {
+        antiPeep.setEnabled(false)
+        syncVisionCamera(requestPermission: false)
+        updateStatusIcon()
+        reportAntiPeepIfChanged()
+        let detail = needsCameraForPresence ? "离开/归来自动幕布继续独立运行" : "摄像头已停机"
+        AntiPeepHUD.shared.show(.info, title: "防偷窥保护已关闭", detail: detail, symbolName: "eye.slash")
+    }
+
+    /// 按当前消费方（防偷窥保护 + 离开/归来自动幕布）按需启停共享摄像头
+    private func syncVisionCamera(requestPermission: Bool, showErrorHUD: Bool = false) {
+        if needsVisionCamera {
+            guard !visionGuard.isGuardWanted, visionGuard.hasTemplates, visionGuard.isModelAvailable else {
+                updateStatusIcon()
+                return
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let result = await self.visionGuard.enableGuard(requestPermission: requestPermission)
+                guard self.needsVisionCamera else {
+                    self.visionGuard.disableGuard()
+                    self.updateStatusIcon()
+                    return
+                }
+                if case .failure(let error) = result, showErrorHUD {
+                    AntiPeepHUD.shared.show(.error, title: "无法启动在场监测", detail: error.localizedDescription)
+                }
+                self.updateStatusIcon()
+                self.debugMonitor.refreshIfOpen()
+            }
+        } else {
+            if visionGuard.isGuardWanted || visionGuard.isCameraRunning {
+                visionGuard.disableGuard()
+                if !antiPeep.manualOverride && overlay.mode != .away {
+                    antiPeep.reset()
+                }
+            }
+            updateStatusIcon()
+            debugMonitor.refreshIfOpen()
         }
     }
 
-    /// 关闭视觉防偷窥（菜单与 socket 共用）
-    private func disableVisionGuard() {
-        visionGuard.disableGuard()
-        if !antiPeep.manualOverride { antiPeep.reset() }
-        AntiPeepHUD.shared.show(.info, title: "视觉防偷窥已关闭", detail: "摄像头已停机", symbolName: "eye.slash")
+    /// 用户开关「离开自动盖上」或「回来自动撤下」时独立驱动摄像头（不再强制要求开启防偷窥）
+    private func handlePresencePrefChanged() {
+        applyAntiPeepPrefs()
+        if isPresenceAutomationEnabled {
+            if !visionGuard.hasTemplates {
+                AntiPeepHUD.shared.show(.warning, title: "请先录入主人面容", detail: "自动盖上/撤下幕布需要识别主人")
+                openEnrollWindow(role: .primary, followUp: .syncPresence)
+                return
+            }
+            if !visionGuard.isModelAvailable {
+                let path = visionGuard.modelURL?.path ?? VisionGuardAdapter.userModelURL.path
+                AntiPeepHUD.shared.show(.error, title: "缺少人脸识别模型",
+                                        detail: VisionGuardAdapterError.modelMissing(expectedPath: path).localizedDescription)
+                return
+            }
+            if needsCameraForPresence {
+                syncVisionCamera(requestPermission: true, showErrorHUD: true)
+            } else {
+                // 仅开了「回来自动撤下」且当前不在离开模式：趁设置窗在前台提前确认相机权限，避免以后弹窗被幕布挡住
+                if VisionGuardAdapter.cameraAuthorizationStatus() == .notDetermined {
+                    Task { @MainActor in _ = await VisionGuardAdapter.requestCameraAccess() }
+                }
+                syncVisionCamera(requestPermission: false)
+            }
+        } else {
+            syncVisionCamera(requestPermission: false)
+        }
+        reportAntiPeepIfChanged()
     }
 
     private func enrollReply(role: FaceTemplateRole) async -> [String: Any] {
@@ -857,21 +1059,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func enrollOwnerPrimary() {
-        openEnrollWindow(role: .primary)
+        openEnrollWindow(role: .primary, followUp: .none)
     }
 
     @objc private func enrollOwnerAlternate() {
-        openEnrollWindow(role: .alternate)
+        openEnrollWindow(role: .alternate, followUp: .none)
     }
 
-    private func openEnrollWindow(role: FaceTemplateRole) {
+    private func openEnrollWindow(role: FaceTemplateRole, followUp: EnrollFollowUp = .none) {
+        enrollFollowUp = followUp
         faceEnrollWindow.show(role: role, label: role.defaultLabel)
     }
 
-    /// 设置里的反应方式与离开检测写进协调器策略
+    /// 设置里的反应方式、离开自动盖幕布与归来自动撤幕布写进协调器策略
     private func applyAntiPeepPrefs() {
         antiPeep.policy.responseStyle = Prefs.antiPeepResponse
         antiPeep.policy.awayWhenOwnerLeftAfter = Prefs.awayWhenOwnerLeft
+        antiPeep.policy.liftAwayWhenOwnerReturned = Prefs.liftAwayWhenOwnerReturned
     }
 
     /// 提示条上点了「这是我」且验证通过：先撤遮挡，再让引擎把画面里的人脸改认成主人
@@ -906,8 +1110,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard alert.runModal() == .alertSecondButtonReturn else { return }
         switch visionGuard.clearOwnerTemplates() {
         case .success:
+            antiPeep.setEnabled(false)
             if !antiPeep.manualOverride { antiPeep.reset() }
-            AntiPeepHUD.shared.show(.info, title: "已清除主人面容模板", detail: "视觉防偷窥已同步关闭", symbolName: "trash")
+            AntiPeepHUD.shared.show(.info, title: "已清除主人面容模板", detail: "防偷窥与在场监测已同步关闭", symbolName: "trash")
         case .failure(let error):
             AntiPeepHUD.shared.show(.error, title: "清除面容模板失败", detail: error.localizedDescription)
             showVisionGuardAlert(title: "清除面容模板失败", error: error)

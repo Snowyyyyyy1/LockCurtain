@@ -627,7 +627,7 @@ final class OverlayController: AntiPeepOverlaySink {
         inputFilter.passHuman = { [weak self] type, event in
             MainActor.assumeIsolated { self?.passToUnlock(type, event) ?? false }
         }
-        panel.orderFrontRegardless()
+        panel.presentAnimated()
         panel.focusPassword()
         // 还没实测私有空间里的面板能不能拿到键盘焦点，先记下来
         Task { @MainActor [weak self] in
@@ -828,6 +828,13 @@ final class OverlayController: AntiPeepOverlaySink {
     func liftFromPhone() {
         guard let mode else { return }
         NSLog("phone lift -> 撤遮罩 (%@), system locked=%d", "\(mode)", sessionLocked() ? 1 : 0)
+        hide()
+    }
+
+    /// 视觉防偷窥确认主人回来：仅在离开模式下直接撤下遮罩（不先锁屏），正在执行锁屏流程时不打断
+    func liftForOwnerReturn() {
+        guard mode == .away, !locking else { return }
+        NSLog("owner return -> 撤遮罩 (away), system locked=%d", sessionLocked() ? 1 : 0)
         hide()
     }
 

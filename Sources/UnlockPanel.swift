@@ -1,4 +1,9 @@
-// UnlockPanel.swift —— 离开模式「回来时：验证」用的解锁面板
+// UnlockPanel.swift —— 离开模式「回来时：验证」与防偷窥「这是我」用的解锁面板
+//
+// [INPUT]: 依赖 AppKit、LocalAuthentication、LocalAuthenticationEmbeddedUI、OpenDirectory、QuartzCore
+// [OUTPUT]: 导出 UnlockPanel（毛玻璃承托、密码框与提交箭头/校验微指示器、触控 ID、入场微缩放淡入、错码抖动）
+// [POS]: 遮罩与防偷窥层上的独立非激活认证面板，由 OverlayController 在私有空间中拉起，不抢前台 app 焦点
+// [PROTOCOL]: Update this header on change, then check GEMINI.md
 //
 // 像系统锁屏那样：头像、名字、密码框、触控 ID，全在 LockCurtain 自己的窗口里，
 // 不弹任何系统框。密码交给系统在本机核对（OpenDirectory），LockCurtain 不保存、不记录。
@@ -10,6 +15,7 @@ import AppKit
 import LocalAuthentication
 import LocalAuthenticationEmbeddedUI
 import OpenDirectory
+import QuartzCore
 
 @MainActor
 final class UnlockPanel: NSPanel {
@@ -18,7 +24,10 @@ final class UnlockPanel: NSPanel {
     /// Esc
     var onCancel: (() -> Void)?
 
+    private let backdropView = NSVisualEffectView()
     private let passwordField = NSSecureTextField(frame: .zero)
+    private let submitButton = NSButton(frame: .zero)
+    private let spinner = NSProgressIndicator(frame: .zero)
     private let hintLabel = NSTextField(labelWithString: "")
     /// 密码框下面的红字：错了几次、还能试几次（D7）
     private let errorLabel = NSTextField(labelWithString: "")
@@ -64,8 +73,55 @@ final class UnlockPanel: NSPanel {
         _ = makeFirstResponder(passwordField)
     }
 
-    /// 核对密码期间禁止再输入
-    func setBusy(_ busy: Bool) { passwordField.isEnabled = !busy }
+    /// 轻量入场：160ms 强 ease-out 淡入 + 微缩放，减弱动态效果时直接显示
+    func presentAnimated() {
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if reduceMotion {
+            alphaValue = 1
+            orderFrontRegardless()
+            return
+        }
+        alphaValue = 0
+        if let layer = backdropView.layer {
+            let mx = backdropView.bounds.midX, my = backdropView.bounds.midY
+            var start = CATransform3DIdentity
+            start = CATransform3DTranslate(start, mx, my, 0)
+            start = CATransform3DScale(start, 0.96, 0.96, 1)
+            start = CATransform3DTranslate(start, -mx, -my, 0)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.transform = start
+            CATransaction.commit()
+        }
+        orderFrontRegardless()
+        let curve = CAMediaTimingFunction(controlPoints: 0.23, 1.0, 0.32, 1.0)
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.16
+            ctx.timingFunction = curve
+            animator().alphaValue = 1
+        }
+        if let layer = backdropView.layer {
+            let anim = CABasicAnimation(keyPath: "transform")
+            anim.fromValue = layer.transform
+            anim.toValue = CATransform3DIdentity
+            anim.duration = 0.16
+            anim.timingFunction = curve
+            layer.transform = CATransform3DIdentity
+            layer.add(anim, forKey: "unlockScaleIn")
+        }
+    }
+
+    /// 核对密码期间禁止再输入，并显示微加载态，避免误以为卡死
+    func setBusy(_ busy: Bool) {
+        passwordField.isEnabled = !busy
+        submitButton.isHidden = busy
+        spinner.isHidden = !busy
+        if busy {
+            spinner.startAnimation(nil)
+        } else {
+            spinner.stopAnimation(nil)
+        }
+    }
 
     /// 密码不对：抖一下、密码框下面一行红字说还能试几次，再把焦点放回密码框
     func rejected(attemptsLeft: Int) {
@@ -113,6 +169,18 @@ final class UnlockPanel: NSPanel {
     }
 
     private func buildContent(ctx: LAContext?) {
+        backdropView.translatesAutoresizingMaskIntoConstraints = false
+        backdropView.blendingMode = .behindWindow
+        backdropView.material = .hudWindow
+        backdropView.state = .active
+        backdropView.appearance = NSAppearance(named: .darkAqua)
+        backdropView.wantsLayer = true
+        backdropView.layer?.cornerRadius = 24
+        backdropView.layer?.masksToBounds = true
+        backdropView.layer?.backgroundColor = NSColor(calibratedWhite: 0.06, alpha: 0.32).cgColor
+        backdropView.layer?.borderWidth = 1
+        backdropView.layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
+
         let stack = NSStackView(frame: .zero)
         stack.orientation = .vertical
         stack.alignment = .centerX
@@ -126,6 +194,8 @@ final class UnlockPanel: NSPanel {
         avatar.wantsLayer = true
         avatar.layer?.cornerRadius = 32
         avatar.layer?.masksToBounds = true
+        avatar.layer?.borderWidth = 1.5
+        avatar.layer?.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
         NSLayoutConstraint.activate([
             avatar.widthAnchor.constraint(equalToConstant: 64),
             avatar.heightAnchor.constraint(equalToConstant: 64),
@@ -137,11 +207,13 @@ final class UnlockPanel: NSPanel {
 
         let box = NSView(frame: .zero)
         box.wantsLayer = true
-        box.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.18).cgColor
-        box.layer?.cornerRadius = 15
+        box.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.16).cgColor
+        box.layer?.cornerRadius = 16
+        box.layer?.borderWidth = 1
+        box.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
         NSLayoutConstraint.activate([
-            box.widthAnchor.constraint(equalToConstant: 200),
-            box.heightAnchor.constraint(equalToConstant: 30),
+            box.widthAnchor.constraint(equalToConstant: 212),
+            box.heightAnchor.constraint(equalToConstant: 32),
         ])
         passwordField.isBordered = false
         passwordField.drawsBackground = false
@@ -155,12 +227,35 @@ final class UnlockPanel: NSPanel {
         passwordField.translatesAutoresizingMaskIntoConstraints = false
         passwordField.target = self
         passwordField.action = #selector(submitFromField)
+
+        submitButton.isBordered = false
+        submitButton.image = NSImage(systemSymbolName: "arrow.right.circle.fill", accessibilityDescription: "提交密码")?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 15, weight: .medium))
+        submitButton.contentTintColor = NSColor.white.withAlphaComponent(0.75)
+        submitButton.target = self
+        submitButton.action = #selector(submitFromField)
+        submitButton.translatesAutoresizingMaskIntoConstraints = false
+
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.isDisplayedWhenStopped = false
+        spinner.isHidden = true
+        spinner.translatesAutoresizingMaskIntoConstraints = false
+
         // 高度不定死：文本框的字贴着顶上画，定高 28 会让字偏上；用自身高度再在框里垂直居中
         box.addSubview(passwordField)
+        box.addSubview(submitButton)
+        box.addSubview(spinner)
         NSLayoutConstraint.activate([
-            passwordField.centerXAnchor.constraint(equalTo: box.centerXAnchor),
+            passwordField.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 13),
+            passwordField.trailingAnchor.constraint(equalTo: submitButton.leadingAnchor, constant: -4),
             passwordField.centerYAnchor.constraint(equalTo: box.centerYAnchor),
-            passwordField.widthAnchor.constraint(equalToConstant: 180),
+            submitButton.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -6),
+            submitButton.centerYAnchor.constraint(equalTo: box.centerYAnchor),
+            submitButton.widthAnchor.constraint(equalToConstant: 22),
+            submitButton.heightAnchor.constraint(equalToConstant: 22),
+            spinner.centerXAnchor.constraint(equalTo: submitButton.centerXAnchor),
+            spinner.centerYAnchor.constraint(equalTo: submitButton.centerYAnchor),
         ])
 
         let hint = NSStackView(frame: .zero)
@@ -172,7 +267,7 @@ final class UnlockPanel: NSPanel {
             hint.addArrangedSubview(authView)
         }
         hintLabel.font = .systemFont(ofSize: 12)
-        hintLabel.textColor = NSColor.white.withAlphaComponent(0.6)
+        hintLabel.textColor = NSColor.white.withAlphaComponent(0.66)
         hintLabel.stringValue = ctx == nil ? "输入密码" : "触控 ID 或输入密码"
         hint.addArrangedSubview(hintLabel)
 
@@ -182,10 +277,15 @@ final class UnlockPanel: NSPanel {
 
         for v in [avatar, name, box, errorLabel, hint] { stack.addArrangedSubview(v) }
         guard let content = contentView else { return }
-        content.addSubview(stack)
+        content.addSubview(backdropView)
+        backdropView.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.centerXAnchor.constraint(equalTo: content.centerXAnchor),
-            stack.centerYAnchor.constraint(equalTo: content.centerYAnchor),
+            backdropView.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            backdropView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            backdropView.topAnchor.constraint(equalTo: content.topAnchor),
+            backdropView.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            stack.centerXAnchor.constraint(equalTo: backdropView.centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: backdropView.centerYAnchor),
         ])
     }
 

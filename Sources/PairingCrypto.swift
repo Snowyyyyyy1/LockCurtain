@@ -87,11 +87,12 @@ enum PairingCrypto {
         case liftNow = 0x0D
         case liftResult = 0x0E
         case keepAwakeState = 0x0F
+        case antiPeepState = 0x10
 
         var isHandshake: Bool {
             switch self {
             case .pairRequest, .pairResponse, .pairReject, .pairConfirm, .pairAccepted, .pairAbort: return true
-            case .command, .revoke, .state, .ack, .poll, .presence, .liftNow, .liftResult, .keepAwakeState: return false
+            case .command, .revoke, .state, .ack, .poll, .presence, .liftNow, .liftResult, .keepAwakeState, .antiPeepState: return false
             }
         }
 
@@ -551,6 +552,37 @@ enum PairingCrypto {
               hmacValid(Data(b[(head + len)...]), for: Data(b[0..<(head + len)]), key: key),
               let name = String(bytes: b[head..<(head + len)], encoding: .utf8) else { return nil }
         return (uint64(b[18..<26]), b[26], uint64(b[27..<35]), name)
+    }
+
+    // MARK: - 视觉防偷窥状态（协议扩展 0x10，老手机见到不认识的类型会自动丢弃）
+
+    enum AntiPeepWireMode: UInt8 {
+        /// 未录入面容或缺少本地模型
+        case unavailable = 0
+        /// 已关闭
+        case off = 1
+        /// 监控中（含系统锁屏/休眠待机）
+        case monitoring = 2
+        /// 临时暂停中（pauseEndsAt 为恢复的 Unix 秒）
+        case paused = 3
+        /// 检测到旁人，正在防窥保护
+        case shielding = 4
+    }
+
+    static func makeAntiPeepState(phoneID: UUID, seq: UInt64, mode: UInt8, pauseEndsAt: UInt64,
+                                  key: SymmetricKey) -> Data {
+        let signed = header(.antiPeepState) + bytes(phoneID) + bigEndian(seq) + Data([mode]) + bigEndian(pauseEndsAt)
+        return signed + hmac(signed, key: key)
+    }
+
+    static func openAntiPeepState(_ data: Data, phoneID: UUID, key: SymmetricKey)
+        -> (seq: UInt64, mode: UInt8, pauseEndsAt: UInt64)? {
+        let b = [UInt8](data)
+        let head = 2 + 16 + 8 + 1 + 8
+        guard (try? check(b, .antiPeepState)) != nil, b.count == head + 32,
+              uuid(b[2..<18]) == phoneID,
+              hmacValid(Data(b[head...]), for: Data(b[0..<head]), key: key) else { return nil }
+        return (uint64(b[18..<26]), b[26], uint64(b[27..<35]))
     }
 
     // MARK: - 手机撤下幕布

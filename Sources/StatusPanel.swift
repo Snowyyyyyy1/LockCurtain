@@ -15,6 +15,9 @@ import AppKit
 import SwiftUI
 
 struct AntiPeepPanelSnapshot {
+    /// 防偷窥保护（旁人模糊/调暗/提醒）是否开启；与「离开自动盖上 / 回来自动撤下」独立
+    let isPeepShieldEnabled: Bool
+    /// 共享视觉摄像头是否被任一功能（防偷窥或在场自动幕布）请求运行
     let isGuardWanted: Bool
     let isCameraRunning: Bool
     let isSuspendedBySystem: Bool
@@ -22,8 +25,12 @@ struct AntiPeepPanelSnapshot {
     let enrollingProgress: String
     let hasTemplates: Bool
     let templateCount: Int
+    /// 自动学习产生的独立模板数（用于决定是否可重置自动学习）
+    let learnedTemplateCount: Int
     /// 认出主人时累计自动学习的次数
     let learnedUpdateCount: Int
+    let isModelAvailable: Bool
+    let modelPath: String
     let isPaused: Bool
     let pauseRemainingMinutes: Int
     let manualOverride: Bool
@@ -44,6 +51,7 @@ struct StatusPanelActions {
     let preview: () -> Void
     let openPairing: () -> Void
     let openPhonePage: () -> Void
+    let openAntiPeepSettings: () -> Void
     let openSettings: () -> Void
     let toggleAntiPeep: (Bool) -> Void
     let enrollPrimary: () -> Void
@@ -68,6 +76,7 @@ final class StatusPanelController: NSObject, NSPopoverDelegate {
                 preview: { close(); actions.preview() },
                 openPairing: { close(); actions.openPairing() },
                 openPhonePage: { close(); actions.openPhonePage() },
+                openAntiPeepSettings: { close(); actions.openAntiPeepSettings() },
                 openSettings: { close(); actions.openSettings() },
                 toggleAntiPeep: { wantOn in
                     let snap = actions.snapshotAntiPeep()
@@ -113,6 +122,7 @@ private struct StatusPanelView: View {
     let preview: () -> Void
     let openPairing: () -> Void
     let openPhonePage: () -> Void
+    let openAntiPeepSettings: () -> Void
     let openSettings: () -> Void
     let toggleAntiPeep: (Bool) -> Void
     let enrollPrimary: () -> Void
@@ -146,6 +156,7 @@ private struct StatusPanelView: View {
                     },
                     onEnrollPrimary: enrollPrimary,
                     onEnrollAlternate: enrollAlternate,
+                    onOpenAntiPeepSettings: openAntiPeepSettings,
                     onTogglePause: {
                         togglePauseAntiPeep()
                         antiPeepTick &+= 1
@@ -172,9 +183,13 @@ private struct StatusPanelView: View {
 private struct AntiPeepCard: View {
     let snapshot: AntiPeepPanelSnapshot
     @AppStorage(PrefKey.antiPeepResponse) private var response = AntiPeepResponseStyle.blur
+    @AppStorage(PrefKey.awayWhenOwnerLeft) private var ownerLeftSeconds = 0
+    @AppStorage(PrefKey.liftAwayWhenOwnerReturned) private var liftOnOwnerReturn = false
+    @State private var showDetails = false
     let onToggleGuard: (Bool) -> Void
     let onEnrollPrimary: () -> Void
     let onEnrollAlternate: () -> Void
+    let onOpenAntiPeepSettings: () -> Void
     let onTogglePause: () -> Void
     let onToggleDebug: () -> Void
 
@@ -188,7 +203,7 @@ private struct AntiPeepCard: View {
         if snapshot.phase == .temporarilyCleared {
             return ("临时清晰", Color(nsColor: .systemBlue), "eye.fill")
         }
-        if snapshot.isPaused {
+        if snapshot.isPeepShieldEnabled && snapshot.isPaused {
             return ("暂停中 (\(snapshot.pauseRemainingMinutes)m)", Color(nsColor: .systemGray), "pause.circle.fill")
         }
         if let err = snapshot.lastError, !err.isEmpty, !snapshot.isCameraRunning {
@@ -200,7 +215,7 @@ private struct AntiPeepCard: View {
         if snapshot.isGuardWanted && snapshot.isSuspendedBySystem {
             return ("锁屏休眠中", Color(nsColor: .systemGray), "moon.zzz.fill")
         }
-        if snapshot.isGuardWanted {
+        if snapshot.isPeepShieldEnabled {
             switch snapshot.visionState {
             case .peepingConfirmed:
                 return ("防窥模糊中", Color(nsColor: .systemRed), "eye.slash.fill")
@@ -214,6 +229,16 @@ private struct AntiPeepCard: View {
                 return (snapshot.isCameraRunning ? "监控中" : "启动中", Color(nsColor: .systemGreen), "eye.fill")
             }
         }
+        // 防偷窥关闭，但「离开自动盖上 / 回来自动撤下」独立运行中
+        if snapshot.isGuardWanted {
+            if case .ownerAbsent = snapshot.visionState {
+                return ("在场监测·暂离", Color(nsColor: .systemTeal), "person.slash")
+            }
+            return (snapshot.isCameraRunning ? "在场监测中" : "启动中", Color(nsColor: .systemTeal), "person.crop.circle")
+        }
+        if liftOnOwnerReturn {
+            return ("待机·归来撤幕", Color(nsColor: .systemTeal), "person.crop.circle.badge.checkmark")
+        }
         return ("已关闭", Color(nsColor: .systemGray), "eye.slash")
     }
 
@@ -225,19 +250,19 @@ private struct AntiPeepCard: View {
             return err
         }
         if !snapshot.hasTemplates {
-            return "先录入主人面容（仅存本地特征向量），即可一键开启防偷窥。"
+            return "先录入主人面容（仅存本地特征向量），即可独立使用防偷窥与自动盖/撤幕布。"
         }
-        if snapshot.isPaused {
-            return "已临时暂停，约 \(snapshot.pauseRemainingMinutes) 分钟后自动恢复监控。"
+        if snapshot.isPeepShieldEnabled && snapshot.isPaused {
+            return "防偷窥已暂停，约 \(snapshot.pauseRemainingMinutes) 分钟后恢复；自动盖/撤幕布不受影响。"
         }
         if snapshot.isGuardWanted && snapshot.isSuspendedBySystem {
             return "系统锁屏/休眠时已自动关闭摄像头，解锁后恢复。"
         }
-        if snapshot.isGuardWanted && snapshot.isCameraRunning {
+        if snapshot.isPeepShieldEnabled && snapshot.isCameraRunning {
             switch snapshot.visionState {
             case .peepingConfirmed(let count, let dir):
                 let whereText = dir.map { "（\($0.localizedLabel)）" } ?? ""
-                return "已检测到 \(count) 位旁人看屏\(whereText)，屏幕实时模糊保护中。"
+                return "已检测到 \(count) 位旁人看屏\(whereText)，屏幕实时保护中。"
             case .peepingSuspected(let count):
                 return "检测到 \(count) 位疑似旁人，正在防抖确认…"
             case .ownerClear:
@@ -248,14 +273,27 @@ private struct AntiPeepCard: View {
                 return "摄像头已启动，正在检测画面…"
             }
         }
-        return "已录入 \(snapshot.templateCount) 条面容模板，打开右侧开关即可开始监控。"
+        if !snapshot.isPeepShieldEnabled && snapshot.isGuardWanted {
+            if case .ownerAbsent(let sec) = snapshot.visionState {
+                return "防偷窥已关闭；主人已离开镜头约 \(Int(sec)) 秒（满 \(ownerLeftSeconds) 秒自动盖幕布）。"
+            }
+            return "防偷窥已关闭；仅在场监测，离开 \(ownerLeftSeconds) 秒自动盖上幕布。"
+        }
+        if !snapshot.isPeepShieldEnabled && liftOnOwnerReturn {
+            return "防偷窥已关闭；平时不开镜头，盖上离开幕布后检测到你回来自动撤下。"
+        }
+        return "已录入 \(snapshot.templateCount) 条面容模板，防偷窥与自动盖/撤幕布可独立开关。"
     }
 
     var body: some View {
         let info = badge
         let toggleBinding = Binding<Bool>(
-            get: { snapshot.isGuardWanted },
+            get: { snapshot.isPeepShieldEnabled },
             set: { newVal in onToggleGuard(newVal) }
+        )
+        let autoAwayBinding = Binding<Bool>(
+            get: { ownerLeftSeconds > 0 },
+            set: { ownerLeftSeconds = $0 ? Prefs.awayWhenOwnerLeftChoices[0] : 0 }
         )
 
         VStack(alignment: .leading, spacing: 9) {
@@ -268,7 +306,7 @@ private struct AntiPeepCard: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
-                        Text("视觉防偷窥")
+                        Text("防偷窥保护")
                             .font(.system(size: 14, weight: .semibold))
                         statusPill(text: info.text, color: info.color)
                     }
@@ -284,78 +322,139 @@ private struct AntiPeepCard: View {
                     .toggleStyle(.switch)
                     .controlSize(.small)
                     .disabled(snapshot.isEnrolling)
-                    .help(snapshot.isGuardWanted ? "关闭视觉防偷窥" : "开启视觉防偷窥")
+                    .help(snapshot.isPeepShieldEnabled ? "关闭防偷窥保护（不影响自动盖/撤幕布）" : "开启防偷窥保护")
             }
 
-            // 实时数据条
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 10) {
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(snapshot.isCameraRunning ? Color(nsColor: .systemGreen) : Color(nsColor: .systemGray))
-                            .frame(width: 7, height: 7)
-                        Text(snapshot.isCameraRunning ? "相机运行" : "相机未开")
-                            .font(.system(size: 11, weight: .medium))
-                    }
-                    Text("人脸 \(snapshot.faceCount)")
-                        .font(.system(size: 11).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                    Text("威胁 \(snapshot.threatCount)")
-                        .font(.system(size: 11, weight: snapshot.threatCount > 0 ? .semibold : .regular).monospacedDigit())
-                        .foregroundStyle(snapshot.threatCount > 0 ? Color(nsColor: .systemRed) : .secondary)
-                    Spacer(minLength: 0)
-                    if let ms = snapshot.processingMs, snapshot.isCameraRunning {
-                        Text(String(format: "%.0fms", ms))
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(.tertiary)
+            Text(statusSummaryLine)
+                .font(.system(size: 11.5))
+                .foregroundStyle(snapshot.lastError != nil && !snapshot.isCameraRunning ? Color(nsColor: .systemOrange) : .secondary)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if snapshot.hasTemplates {
+                if snapshot.isPeepShieldEnabled || snapshot.isPaused {
+                    HStack(spacing: 8) {
+                        Text("发现旁人时")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        Picker("发现旁人时", selection: $response) {
+                            ForEach(AntiPeepResponseStyle.allCases, id: \.self) { Text($0.localizedLabel).tag($0) }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .controlSize(.small)
                     }
                 }
 
-                // 主人匹配度进度条
-                ownerMatchBar
-
-                Text(statusSummaryLine)
-                    .font(.system(size: 11))
-                    .foregroundStyle(snapshot.lastError != nil && !snapshot.isCameraRunning ? Color(nsColor: .systemOrange) : .secondary)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(9)
-            .background(Color(nsColor: .controlBackgroundColor).opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
-
-            HStack(spacing: 8) {
-                Text("发现旁人时")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                Picker("发现旁人时", selection: $response) {
-                    ForEach(AntiPeepResponseStyle.allCases, id: \.self) { Text($0.localizedLabel).tag($0) }
+                VStack(spacing: 5) {
+                    HStack(spacing: 8) {
+                        Text(ownerLeftSeconds > 0 ? "离开 \(ownerLeftSeconds)s 自动盖幕布" : "离开自动盖幕布")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 4)
+                        Toggle("", isOn: autoAwayBinding)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.mini)
+                            .help("独立于防偷窥：连续未检测到主人时自动进入离开模式")
+                    }
+                    HStack(spacing: 8) {
+                        Text("回来自动撤幕布")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 4)
+                        Toggle("", isOn: $liftOnOwnerReturn)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.mini)
+                            .help("独立于防偷窥：离开模式下检测到主人回到镜头前且无旁人注视时，自动撤下幕布")
+                    }
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .controlSize(.small)
             }
 
-            // 快捷操作按钮行
+            // 精简主操作行：日常只露高频动作，工程监测收进「详情」
             HStack(spacing: 6) {
-                Button(snapshot.hasTemplates ? "重录正面" : "录入面容", action: onEnrollPrimary)
-                    .controlSize(.small)
-                    .disabled(snapshot.isEnrolling)
-                if snapshot.hasTemplates {
-                    Button("追加模板", action: onEnrollAlternate)
+                if !snapshot.hasTemplates {
+                    Button("录入面容", action: onEnrollPrimary)
+                        .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                         .disabled(snapshot.isEnrolling)
+                } else {
+                    if snapshot.isPeepShieldEnabled || snapshot.isPaused {
+                        Button(snapshot.isPaused ? "恢复防窥" : "暂停15分", action: onTogglePause)
+                            .controlSize(.small)
+                    }
+                    Button("视觉设置…", action: onOpenAntiPeepSettings)
+                        .controlSize(.small)
                 }
-                Button(snapshot.isPaused ? "恢复监控" : "暂停15分", action: onTogglePause)
-                    .controlSize(.small)
-                    .disabled(!snapshot.isGuardWanted && !snapshot.isPaused)
                 Spacer(minLength: 0)
-                Button(action: onToggleDebug) {
-                    Label("调试窗", systemImage: snapshot.isDebugWindowOpen ? "video.fill" : "video")
-                        .labelStyle(.titleAndIcon)
+                Button {
+                    withAnimation(.easeOut(duration: 0.18)) { showDetails.toggle() }
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(showDetails ? "收起" : "详情")
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .rotationEffect(.degrees(showDetails ? 180 : 0))
+                    }
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .contentShape(Rectangle())
                 }
-                .controlSize(.small)
-                .tint(snapshot.isDebugWindowOpen ? .accentColor : nil)
-                .help("开关实时视觉调试悬浮窗")
+                .buttonStyle(.plain)
+                .help("展开实时检测数据、面容模板与调试窗")
+            }
+
+            if showDetails {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 10) {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(snapshot.isCameraRunning ? Color(nsColor: .systemGreen) : Color(nsColor: .systemGray))
+                                .frame(width: 7, height: 7)
+                            Text(snapshot.isCameraRunning ? "相机运行" : "相机未开")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        Text("人脸 \(snapshot.faceCount)")
+                            .font(.system(size: 11).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        Text("威胁 \(snapshot.threatCount)")
+                            .font(.system(size: 11, weight: snapshot.threatCount > 0 ? .semibold : .regular).monospacedDigit())
+                            .foregroundStyle(snapshot.threatCount > 0 ? Color(nsColor: .systemRed) : .secondary)
+                        Spacer(minLength: 0)
+                        if let ms = snapshot.processingMs, snapshot.isCameraRunning {
+                            Text(String(format: "%.0fms", ms))
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+
+                    ownerMatchBar
+
+                    HStack(spacing: 6) {
+                        Button(snapshot.hasTemplates ? "重录正面" : "录入面容", action: onEnrollPrimary)
+                            .controlSize(.small)
+                            .disabled(snapshot.isEnrolling)
+                        if snapshot.hasTemplates {
+                            Button("追加模板", action: onEnrollAlternate)
+                                .controlSize(.small)
+                                .disabled(snapshot.isEnrolling)
+                        }
+                        Spacer(minLength: 0)
+                        Button(action: onToggleDebug) {
+                            Label("调试窗", systemImage: snapshot.isDebugWindowOpen ? "video.fill" : "video")
+                                .labelStyle(.titleAndIcon)
+                        }
+                        .controlSize(.small)
+                        .tint(snapshot.isDebugWindowOpen ? .accentColor : nil)
+                        .help("开关实时视觉调试悬浮窗")
+                    }
+                }
+                .padding(9)
+                .background(Color(nsColor: .controlBackgroundColor).opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
         .padding(12)
@@ -418,6 +517,7 @@ private struct PhoneRow: View {
     @ObservedObject var pairing: PhonePairing
     let openPairing: () -> Void
     let openPhonePage: () -> Void
+    @State private var hovered = false
 
     var body: some View {
         HStack(spacing: 8) {
@@ -435,9 +535,16 @@ private struct PhoneRow: View {
                 Image(systemName: "chevron.right").font(.system(size: 11)).foregroundStyle(.tertiary)
             }
         }
-        .frame(height: 28)
-        .padding(.horizontal, 4)
+        .frame(height: 30)
+        .padding(.horizontal, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(hovered ? Color.primary.opacity(0.06) : Color.clear)
+        )
         .contentShape(Rectangle())
+        .onHover { over in
+            withAnimation(.easeOut(duration: 0.14)) { hovered = over }
+        }
         .onTapGesture(perform: openPhonePage)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isButton)
@@ -568,6 +675,7 @@ private func duration(_ seconds: Double) -> String { KeepAwakeText.duration(seco
 
 private struct SleepHistoryCard: View {
     @ObservedObject var store: SleepLedgerStore
+    @State private var hoverFraction: Double?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -578,11 +686,18 @@ private struct SleepHistoryCard: View {
             }
             if let l = store.ledger {
                 VStack(spacing: 4) {
-                    HistoryBar(ledger: l).frame(height: 12)
-                    HStack { Text("24 小时前"); Spacer(); Text("12 小时前"); Spacer(); Text("现在") }
-                        .font(.system(size: 10))
-                        .foregroundStyle(.tertiary)
+                    HistoryBar(ledger: l, hoverFraction: $hoverFraction)
+                        .frame(height: 14)
+                    if let frac = hoverFraction {
+                        HistoryHoverReadout(ledger: l, fraction: frac)
+                            .transition(.opacity)
+                    } else {
+                        HStack { Text("24 小时前"); Spacer(); Text("12 小时前"); Spacer(); Text("现在") }
+                            .font(.system(size: 10))
+                            .foregroundStyle(.tertiary)
+                    }
                 }
+                .animation(.easeOut(duration: 0.12), value: hoverFraction != nil)
                 HStack(alignment: .top, spacing: 18) {
                     LegendItem(color: sleepColor, label: "睡眠", seconds: l.asleep.totalDuration)
                     LegendItem(color: activeColor, label: "在用", seconds: l.active.totalDuration)
@@ -623,26 +738,89 @@ private struct SleepHistoryCard: View {
     }
 }
 
-/// 24 小时的时间条：底色是醒着但没人用、也没被拦着（在等空闲计时）
+/// 24 小时的时间条：底色是醒着但没人用、也没被拦着（在等空闲计时）；鼠标划过可查看对应时刻与区间明细
 private struct HistoryBar: View {
     let ledger: SleepLedger
+    @Binding var hoverFraction: Double?
 
     var body: some View {
-        Canvas { ctx, size in
-            let w = ledger.window
-            func paint(_ set: IntervalSet, _ color: Color) {
-                for iv in set.intervals {
-                    let x0 = CGFloat((iv.start - w.start) / w.duration) * size.width
-                    let x1 = CGFloat((iv.end - w.start) / w.duration) * size.width
-                    ctx.fill(Path(CGRect(x: x0, y: 0, width: max(x1 - x0, 1), height: size.height)), with: .color(color))
+        GeometryReader { geo in
+            Canvas { ctx, size in
+                let w = ledger.window
+                func paint(_ set: IntervalSet, _ color: Color) {
+                    for iv in set.intervals {
+                        let x0 = CGFloat((iv.start - w.start) / w.duration) * size.width
+                        let x1 = CGFloat((iv.end - w.start) / w.duration) * size.width
+                        ctx.fill(Path(CGRect(x: x0, y: 0, width: max(x1 - x0, 1), height: size.height)), with: .color(color))
+                    }
+                }
+                paint(ledger.asleep, sleepColor)
+                paint(ledger.active, activeColor)
+                paint(ledger.blocked, warmYellow)
+
+                if let frac = hoverFraction {
+                    let x = min(max(0, CGFloat(frac) * size.width), size.width - 1.5)
+                    ctx.fill(Path(CGRect(x: x, y: 0, width: 1.5, height: size.height)), with: .color(.primary.opacity(0.85)))
                 }
             }
-            paint(ledger.asleep, sleepColor)
-            paint(ledger.active, activeColor)
-            paint(ledger.blocked, warmYellow)
+            .background(.quaternary)
+            .clipShape(RoundedRectangle(cornerRadius: 4))
+            .contentShape(Rectangle())
+            .onContinuousHover { phase in
+                switch phase {
+                case .active(let loc):
+                    let w = max(1, geo.size.width)
+                    hoverFraction = min(max(0, Double(loc.x / w)), 1)
+                case .ended:
+                    hoverFraction = nil
+                }
+            }
         }
-        .background(.quaternary)
-        .clipShape(RoundedRectangle(cornerRadius: 3))
+    }
+}
+
+/// 鼠标悬停在 24 小时时间条上时显示的单行区间明细（时刻 + 状态 + 起止时间与时长）
+private struct HistoryHoverReadout: View {
+    let ledger: SleepLedger
+    let fraction: Double
+
+    private static let timeFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
+    var body: some View {
+        let t = ledger.window.start + fraction * ledger.window.duration
+        let sample = Self.inspect(ledger: ledger, at: t)
+        HStack(spacing: 5) {
+            Circle().fill(sample.color).frame(width: 6, height: 6)
+            Text(sample.label)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.primary)
+            Text(sample.detail)
+                .font(.system(size: 10.5).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Spacer(minLength: 0)
+        }
+    }
+
+    private static func inspect(ledger: SleepLedger, at t: Double) -> (label: String, color: Color, detail: String) {
+        let pairs: [(IntervalSet, String, Color)] = [
+            (ledger.blocked, "被阻止", warmYellow),
+            (ledger.active, "在用", activeColor),
+            (ledger.asleep, "睡眠", sleepColor),
+        ]
+        for (set, label, color) in pairs {
+            if let iv = set.intervals.first(where: { t >= $0.start && t <= $0.end }) {
+                let s = timeFmt.string(from: Date(timeIntervalSince1970: iv.start))
+                let e = timeFmt.string(from: Date(timeIntervalSince1970: iv.end))
+                return (label, color, "\(s)–\(e) · \(duration(iv.duration))")
+            }
+        }
+        let clock = timeFmt.string(from: Date(timeIntervalSince1970: t))
+        return ("空闲等待", .secondary, "\(clock)（未睡眠、无阻止）")
     }
 }
 

@@ -193,6 +193,14 @@ public struct AntiPeepPolicy: Equatable, Sendable {
     public var dimOpacity: Float = 0.85
     /// 主人离开镜头多久后进入离开模式；nil 表示不自动进入
     public var awayWhenOwnerLeftAfter: TimeInterval? = nil
+    /// 离开模式下检测到主人回来且无旁人注视时，是否自动撤下幕布（默认关）
+    public var liftAwayWhenOwnerReturned: Bool = false
+    /// 手动在屏幕前盖上离开幕布后，需连续未见主人多久才武装「回来自动撤下」（避免刚盖上就被自己撤掉）
+    public var ownerReturnDepartureGrace: TimeInterval = 3.0
+    /// 触发「主人回来自动撤下」所需的最少连续确认帧数（防单帧误判）
+    public var ownerReturnConfirmFrames: Int = 2
+    /// 触发「主人回来自动撤下」所需的最短持续确认时长（过滤快速走过镜头）
+    public var ownerReturnConfirmDuration: TimeInterval = 0.45
     /// 「这是我」验证通过后，忽略引擎在途旧状态的时长（秒）
     public var ownerConfirmGrace: TimeInterval = 1.0
 

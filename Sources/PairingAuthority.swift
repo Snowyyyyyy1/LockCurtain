@@ -156,11 +156,14 @@ enum Transport: Equatable {
 /// 走网络时手机能做什么：默认拒绝，只有明确列出来的才放行。
 /// 规则在接收这一侧，不靠签名里带什么标记，所以蓝牙上签的撤下 / 解除配对被拿到网络上重放也是拒绝
 enum NetworkPolicy {
-    /// 命令（已去掉 n1: 标记）网络上是否允许。ping、away、awake:off|1h|2h|5h|always、name:*
+    /// 命令（已去掉 n1: 标记）网络上是否允许。ping、away、awake:*、peep:*、name:*
     static func allows(command: String) -> Bool {
         if command.hasPrefix("name:") { return true }
         switch command.lowercased() {
-        case "ping", "away", "awake:off", "awake:1h", "awake:2h", "awake:5h", "awake:always": return true
+        case "ping", "away",
+             "awake:off", "awake:1h", "awake:2h", "awake:5h", "awake:always",
+             "peep:on", "peep:off", "peep:pause", "peep:resume":
+            return true
         default: return false
         }
     }
@@ -501,6 +504,13 @@ final class PairingAuthority {
         guard let record = store.load(phoneID) else { return nil }
         return PairingCrypto.makeKeepAwakeState(phoneID: phoneID, seq: nextSeq(), mode: mode.rawValue, endsAt: endsAt,
                                                 appName: appName, key: record.key)
+    }
+
+    /// 视觉防偷窥状态（0x10），seq 与 State / KeepAwakeState 共用
+    func antiPeepStateMessage(mode: PairingCrypto.AntiPeepWireMode, pauseEndsAt: UInt64, for phoneID: UUID) -> Data? {
+        guard let record = store.load(phoneID) else { return nil }
+        return PairingCrypto.makeAntiPeepState(phoneID: phoneID, seq: nextSeq(), mode: mode.rawValue,
+                                               pauseEndsAt: pauseEndsAt, key: record.key)
     }
 
     /// 已经收下（计数已记）的命令，改回一条签名的「缺权限没做」（Ack status 4）

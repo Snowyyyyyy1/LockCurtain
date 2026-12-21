@@ -38,6 +38,9 @@ struct HomeView: View {
                 Section {
                     macRow
                     keepAwakeRow
+                    if model.antiPeep != nil {
+                        antiPeepRow
+                    }
                     if AppModel.autoCoverVisible {
                         autoRow
                     }
@@ -56,6 +59,9 @@ struct HomeView: View {
                     curtainRow
                     macRow
                     keepAwakeRow
+                    if model.antiPeep != nil {
+                        antiPeepRow
+                    }
                     if AppModel.autoCoverVisible {
                         autoRow
                     }
@@ -128,6 +134,7 @@ struct HomeView: View {
             refused
         }
         .sensoryFeedback(.selection, trigger: model.keepAwakeSuccessCount)
+        .sensoryFeedback(.selection, trigger: model.antiPeepSuccessCount)
         .sensoryFeedback(.impact(weight: .light), trigger: model.liftTapCount)
         .sensoryFeedback(.impact(weight: .light), trigger: model.findAgainTapCount)
         .sensoryFeedback(.warning, trigger: model.liftWarningCount)
@@ -269,10 +276,69 @@ struct HomeView: View {
         }
     }
 
-    /// 保持唤醒没送到：紧贴在那一行下面（它是分组最后一行，所以放在分组 footer 的最上面）
+    /// 视觉防偷窥：同步 Mac 防偷窥状态并支持快捷开启 / 暂停 15 分钟 / 恢复 / 关闭
+    private var antiPeepRow: some View {
+        TimelineView(.periodic(from: .now, by: 30)) { _ in
+            let now = clockNow
+            let state = model.antiPeep
+            let isShielding = state == .shielding
+            let isPaused: Bool = {
+                if case .paused(let until) = state { return until > now }
+                return false
+            }()
+            let isOn = state == .monitoring || isShielding || isPaused
+            Menu {
+                if isPaused {
+                    Button("恢复监控") { model.setAntiPeep(.resume) }
+                    Button("关掉") { model.setAntiPeep(.off) }
+                } else if isOn {
+                    Button("暂停 15 分钟") { model.setAntiPeep(.pause) }
+                    Button("关掉") { model.setAntiPeep(.off) }
+                } else {
+                    Button("开启监控") { model.setAntiPeep(.on) }
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Label {
+                        Text("视觉防偷窥")
+                            .foregroundStyle(model.canControlAntiPeep ? Color.primary : Color.secondary)
+                    } icon: {
+                        Image(systemName: isShielding ? "eye.slash.fill" : (isPaused ? "pause.circle" : "eye"))
+                            .foregroundStyle(isShielding ? Color.red : (model.canControlAntiPeep ? Color.accentColor : Color.secondary))
+                    }
+                    Spacer(minLength: 8)
+                    if model.isSendingAntiPeep {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Text(model.antiPeepDisplayValue(at: now))
+                            .monospacedDigit()
+                            .foregroundStyle(isShielding ? Color.red : Color.secondary)
+                            .contentTransition(.opacity)
+                    }
+                    if model.canControlAntiPeep {
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .contentShape(.rect)
+            }
+            .tint(.primary)
+            .disabled(!model.canControlAntiPeep || model.isSendingAntiPeep)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("视觉防偷窥")
+            .accessibilityValue(model.antiPeepDisplayValue(at: now))
+            .accessibilityHint(model.canControlAntiPeep ? "轻点两下切换防偷窥" : "")
+            .accessibilityAddTraits(.isButton)
+        }
+    }
+
+    /// 保持唤醒 / 视觉防偷窥没送到：紧贴在分组 footer 的最上面
     @ViewBuilder
     private func withKeepAwakeFootnote(@ViewBuilder _ rest: () -> some View) -> some View {
-        if model.keepAwakeDidFail {
+        if model.keepAwakeDidFail || model.antiPeepDidFail {
             VStack(alignment: .leading, spacing: 8) {
                 Text("没送到，再试一次")
                 rest()

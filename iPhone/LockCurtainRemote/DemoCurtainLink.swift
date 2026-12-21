@@ -21,6 +21,7 @@ final class DemoCurtainLink: CurtainLink {
             macName: macName,
             isAway: false,
             keepAwake: .off,
+            antiPeep: .monitoring,
             path: .bluetooth
         )
     }
@@ -80,6 +81,20 @@ final class DemoCurtainLink: CurtainLink {
         case .always: snapshot.keepAwake = .always
         case .oneHour, .twoHours, .fiveHours:
             snapshot.keepAwake = .timed(endsAt: Date().addingTimeInterval(choice.duration ?? 0))
+        }
+        publish()
+        return true
+    }
+
+    /// 视觉防偷窥（演示）：0.4 秒后切换本地状态
+    func setAntiPeep(_ choice: AntiPeepChoice) async -> Bool {
+        guard snapshot.connection == .connected else { return false }
+        try? await Task.sleep(for: .milliseconds(400))
+        guard !Task.isCancelled else { return false }
+        switch choice {
+        case .on, .resume: snapshot.antiPeep = .monitoring
+        case .off: snapshot.antiPeep = .off
+        case .pause: snapshot.antiPeep = .paused(until: Date().addingTimeInterval(15 * 60))
         }
         publish()
         return true
