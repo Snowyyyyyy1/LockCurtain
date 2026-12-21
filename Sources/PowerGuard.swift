@@ -11,6 +11,11 @@
 //                      BetterDisplay 的「组合亮度」也是这么再压暗的。撤遮罩时都恢复。
 //                      进程退出 / 崩溃时系统自动还原 gamma；DDC 亮度和内置屏亮度在 kill -9 时来不及恢复，需手动调回。
 //                      还原 gamma 用 CGDisplayRestoreColorSyncSettings，会连 BetterDisplay 等别的程序设的 gamma 一起还原
+//
+// 内置屏亮度不在主线程读写：DisplayServices 是同步 XPC，要等 corebrightnessd 回话。
+// 2026-12-21 合盖再开盖后 corebrightnessd 不回话，engage() 卡住主线程，遮罩撤不下来，只能 kill。
+// 现在交给 InternalBrightness actor，排在 brightnessChain 上：主线程不等，恢复一定排在调暗之后。
+// 代价：内置屏调暗是异步的，建遮罩时还不知道调没调成，内置屏不进 dimmedDisplayIDs，图案靠空闲降帧停下。
 
 import AppKit
 import IOKit.pwr_mgt
@@ -24,11 +29,13 @@ enum AwaySettings {
 final class PowerGuard {
     private var engaged = false
     private var assertion: IOPMAssertionID = 0
-    private var savedBrightness: [CGDirectDisplayID: Float] = [:]
-    /// 调到 0 亮度的屏：遮罩上的图案在这些屏上不动（看不见，不白画）
+    /// 压黑 gamma 的外接屏：遮罩上的图案在这些屏上不动（看不见，不白画）
     private(set) var dimmedDisplayIDs: Set<CGDirectDisplayID> = []
     /// 外接屏的 DDC 调光（硬件亮度）。外接屏全黑靠 gamma，压了 gamma 的屏才进 dimmedDisplayIDs
     private let externalDDC = ExternalDisplayDDC()
+    private let internalBrightness = InternalBrightness()
+    /// 内置屏调暗 / 恢复排成一条链，和 ddcChain 分开：一条卡住不拖另一条
+    private var brightnessChain: Task<Void, Never>?
     /// 调暗 / 恢复排成一条链：撤得快时恢复也一定排在调暗之后
     private var ddcChain: Task<Void, Never>?
     /// 压过外接屏的 gamma，撤遮罩时要还原
@@ -56,35 +63,19 @@ final class PowerGuard {
     }
 
     // MARK: - 亮度
-    private typealias GetFn = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Float>) -> Int32
-    private typealias SetFn = @convention(c) (CGDirectDisplayID, Float) -> Int32
-
-    private static func symbol<T>(_ name: String, as: T.Type) -> T? {
-        guard let h = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_NOW),
-              let s = dlsym(h, name) else { return nil }
-        return unsafeBitCast(s, to: T.self)
-    }
-
     private func dim() {
-        guard let get = Self.symbol("DisplayServicesGetBrightness", as: GetFn.self),
-              let set = Self.symbol("DisplayServicesSetBrightness", as: SetFn.self) else {
-            NSLog("PowerGuard: DisplayServices 不可用，跳过调暗")
-            return
-        }
-        for id in NSScreen.screens.map(\.displayID) {
-            var b: Float = 0
-            guard get(id, &b) == 0 else { continue }
-            savedBrightness[id] = b
-            let r = set(id, 0)
-            if r == 0 { dimmedDisplayIDs.insert(id) }
-            NSLog("PowerGuard: display %u brightness %.2f -> 0, set=%d", id, b, r)
+        let screens = NSScreen.screens.map(\.displayID)
+        let brightness = internalBrightness
+        brightnessChain = Task { [previous = brightnessChain] in
+            await previous?.value
+            await brightness.dim(screens)
         }
     }
 
     /// DisplayServices 管不了的外接屏交给 DDC
     private func dimExternal() {
         let external = NSScreen.screens.map(\.displayID)
-            .filter { savedBrightness[$0] == nil && CGDisplayIsBuiltin($0) == 0 }
+            .filter { CGDisplayIsBuiltin($0) == 0 }
         guard !external.isEmpty else { return }
         for id in external {
             let r = CGSetDisplayTransferByFormula(id, 0, 0, 1, 0, 0, 1, 0, 0, 1)
@@ -113,10 +104,49 @@ final class PowerGuard {
 
     private func restoreBrightness() {
         restoreExternal()
-        defer { savedBrightness.removeAll(); dimmedDisplayIDs.removeAll() }
-        guard !savedBrightness.isEmpty,
+        dimmedDisplayIDs.removeAll()
+        let brightness = internalBrightness
+        brightnessChain = Task { [previous = brightnessChain] in
+            await previous?.value
+            await brightness.restore()
+        }
+    }
+}
+
+/// 内置屏亮度（DisplayServices 私有 API）。调用会阻塞到 corebrightnessd 回话，所以不能在主线程上调。
+/// corebrightnessd 不回话时卡住的是 actor 占用的那一个线程，链上后面的任务挂起等待，不再占线程。
+private actor InternalBrightness {
+    private typealias GetFn = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Float>) -> Int32
+    private typealias SetFn = @convention(c) (CGDirectDisplayID, Float) -> Int32
+
+    private var saved: [CGDirectDisplayID: Float] = [:]
+
+    private static func symbol<T>(_ name: String, as: T.Type) -> T? {
+        guard let h = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_NOW),
+              let s = dlsym(h, name) else { return nil }
+        return unsafeBitCast(s, to: T.self)
+    }
+
+    /// 读不到亮度的屏（外接屏返回 1000）跳过。已经记过的屏不重复记（两次 dim 之间没 restore 时不把 0 当原值）
+    func dim(_ displays: [CGDirectDisplayID]) {
+        guard let get = Self.symbol("DisplayServicesGetBrightness", as: GetFn.self),
+              let set = Self.symbol("DisplayServicesSetBrightness", as: SetFn.self) else {
+            NSLog("PowerGuard: DisplayServices 不可用，跳过调暗")
+            return
+        }
+        for id in displays where saved[id] == nil {
+            var b: Float = 0
+            guard get(id, &b) == 0 else { continue }
+            saved[id] = b
+            NSLog("PowerGuard: display %u brightness %.2f -> 0, set=%d", id, b, set(id, 0))
+        }
+    }
+
+    func restore() {
+        defer { saved.removeAll() }
+        guard !saved.isEmpty,
               let set = Self.symbol("DisplayServicesSetBrightness", as: SetFn.self) else { return }
-        for (id, b) in savedBrightness {
+        for (id, b) in saved {
             NSLog("PowerGuard: display %u brightness -> %.2f, set=%d", id, b, set(id, b))
         }
     }
