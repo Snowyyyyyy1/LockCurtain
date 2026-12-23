@@ -110,6 +110,7 @@ internal sealed partial class TrayApp : ApplicationContext
         hotkey.Dispose();
         pairing?.Close();
         overlay.Hide();
+        overlay.WaitForBrightness(3000);
         server.Stop();
         watcher.Dispose();
         menuOwner.DestroyHandle();

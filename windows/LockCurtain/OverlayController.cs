@@ -191,6 +191,9 @@ internal sealed class OverlayController
         StateChanged?.Invoke();
     }
 
+    /// 退出前等亮度恢复做完（见 PowerGuard.WaitForBrightness）
+    public void WaitForBrightness(int ms) => power.WaitForBrightness(ms);
+
     void CloseForms()
     {
         foreach (var f in forms) f.Close();
