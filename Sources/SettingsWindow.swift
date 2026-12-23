@@ -203,6 +203,7 @@ private struct GeneralPane: View {
     @State private var pickingImage = false
     @AppStorage(PrefKey.curtainBackground) private var background = CurtainBackground.wallpaper
     @State private var backgroundThumbs: [CurtainBackground: CGImage] = [:]
+    @AppStorage(PrefKey.curtainSign) private var signText = Prefs.defaultCurtainSign
     @AppStorage(PrefKey.curtainTitle) private var curtainTitle = Prefs.defaultCurtainTitle
     /// nil = 没改过，跟着「回来时」变（D6）
     @AppStorage(PrefKey.curtainSubtitle) private var storedSubtitle: String?
@@ -285,12 +286,26 @@ private struct GeneralPane: View {
                     }
                     Toggle("裁成圆形", isOn: $roundImage)
                 }
+                if art == .sign {
+                    LabeledContent {
+                        TextEditor(text: $signText)
+                            .font(.body)
+                            .multilineTextAlignment(.center)
+                            .scrollContentBackground(.hidden)
+                            .padding(6)
+                            .frame(height: 84)
+                            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 6))
+                    } label: {
+                        Text("告示内容")
+                        if signText != Prefs.defaultCurtainSign {
+                            Button("恢复默认") { signText = Prefs.defaultCurtainSign }
+                        }
+                    }
+                }
             } header: {
                 Text("幕布图案")
             } footer: {
-                Text(art == .custom ? "没选图片时用账户头像。选的图会缩小后存进 LockCurtain 的设置，原图删掉也不影响。下次盖上幕布时生效。"
-                                    : "显示在幕布中间、提示文案上方。下次盖上幕布时生效。")
-                    .foregroundStyle(.secondary)
+                Text(artFooter).foregroundStyle(.secondary)
             }
             Section {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 12, alignment: .top)], alignment: .leading, spacing: 12) {
@@ -305,25 +320,8 @@ private struct GeneralPane: View {
                 Text("壁纸和模糊壁纸用盖上幕布时抓到的当前壁纸；星空、远山、碳纤维是程序画的，不用抓屏。下次盖上幕布时生效。")
                     .foregroundStyle(.secondary)
             }
-            Section {
-                TextField("标题", text: $curtainTitle, prompt: Text("不显示"))
-                TextField("提示", text: Binding(
-                    get: { storedSubtitle ?? Prefs.defaultCurtainSubtitle(for: .away, unlock: awayUnlock) },
-                    set: { storedSubtitle = $0 }), prompt: Text("不显示"))
-            } header: {
-                Text("幕布文字")
-            } footer: {
-                HStack {
-                    Text("显示在图案下面，太长会自动换行。留空就不显示这一行。下次盖上幕布时生效。")
-                        .foregroundStyle(.secondary)
-                    if curtainTitle != Prefs.defaultCurtainTitle || Prefs.customCurtainSubtitle != nil {
-                        Button("恢复默认") {
-                            curtainTitle = Prefs.defaultCurtainTitle
-                            storedSubtitle = nil
-                        }
-                    }
-                }
-            }
+            // 告示牌整屏都是自己的字，不带图案下面那两行
+            if art != .sign { textSection }
             Section {
                 Toggle("锁屏时也盖上幕布", isOn: $curtainOnLock)
             } header: {
@@ -352,6 +350,36 @@ private struct GeneralPane: View {
             }
         }
         .formStyle(.grouped)
+    }
+
+    private var textSection: some View {
+        Section {
+            TextField("标题", text: $curtainTitle, prompt: Text("不显示"))
+            TextField("提示", text: Binding(
+                get: { storedSubtitle ?? Prefs.defaultCurtainSubtitle(for: .away, unlock: awayUnlock) },
+                set: { storedSubtitle = $0 }), prompt: Text("不显示"))
+        } header: {
+            Text("幕布文字")
+        } footer: {
+            HStack {
+                Text("显示在图案下面，太长会自动换行。留空就不显示这一行。下次盖上幕布时生效。")
+                    .foregroundStyle(.secondary)
+                if curtainTitle != Prefs.defaultCurtainTitle || Prefs.customCurtainSubtitle != nil {
+                    Button("恢复默认") {
+                        curtainTitle = Prefs.defaultCurtainTitle
+                        storedSubtitle = nil
+                    }
+                }
+            }
+        }
+    }
+
+    private var artFooter: String {
+        switch art {
+        case .custom: "没选图片时用账户头像。选的图会缩小后存进 LockCurtain 的设置，原图删掉也不影响。下次盖上幕布时生效。"
+        case .sign: "大字铺满整个屏幕，第一行最大，一行越短字越大。黑底还是白底在下面「幕布背景」里选纯黑或纯白，文字颜色自动跟着变；清空就只剩背景。盖着告示牌时屏幕一直亮着，也不会调暗。下次盖上幕布时生效。"
+        default: "显示在幕布中间、提示文案上方。下次盖上幕布时生效。"
+        }
     }
 
     private func setOpenAtLogin(_ on: Bool) {
@@ -384,25 +412,29 @@ private struct CurtainMiniPreview: View {
         GeometryReader { geo in
             let k = geo.size.width / Self.screen.width
             ZStack {
-                Color.black
+                Color(nsColor: background.base)
                 if let thumbnail {
                     Image(decorative: thumbnail, scale: 1).resizable().scaledToFill()
                 }
                 Color.black.opacity(background.dim)
-                if art != .none {
+                if art == .sign {
+                    SignView(ink: Color(nsColor: background.ink))
+                } else if art != .none {
                     CurtainArtView(art: art, animated: true, center: artScreenCenter)
                         .frame(width: art.size, height: art.size)
                         .background(ScreenCenterProbe(center: $artScreenCenter))
                         .position(x: Self.screen.width / 2, y: Self.screen.height / 2 + art.offsetY)
                 }
                 // 和 OverlayController.buildText 一样：顶边在屏幕中线下 10 点，最宽 480 点
-                VStack(spacing: 15) {
-                    line(title, .system(size: 15, weight: .medium))
-                    line(subtitle, .system(size: 12, weight: .semibold))
+                if art != .sign {
+                    VStack(spacing: 15) {
+                        line(title, .system(size: 15, weight: .medium))
+                        line(subtitle, .system(size: 12, weight: .semibold))
+                    }
+                    .frame(maxWidth: 480)
+                    .padding(.top, Self.screen.height / 2 + 10)
+                    .frame(width: Self.screen.width, height: Self.screen.height, alignment: .top)
                 }
-                .frame(maxWidth: 480)
-                .padding(.top, Self.screen.height / 2 + 10)
-                .frame(width: Self.screen.width, height: Self.screen.height, alignment: .top)
             }
             .frame(width: Self.screen.width, height: Self.screen.height)
             .clipped()
@@ -426,7 +458,7 @@ private struct CurtainMiniPreview: View {
     private func line(_ text: String, _ font: Font) -> some View {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if !t.isEmpty {
-            Text(t).font(font).foregroundStyle(.white.opacity(0.5)).multilineTextAlignment(.center)
+            Text(t).font(font).foregroundStyle(Color(nsColor: background.ink).opacity(0.5)).multilineTextAlignment(.center)
         }
     }
 }
@@ -543,12 +575,14 @@ private struct BackgroundTile: View {
     let selected: Bool
     let action: () -> Void
     @State private var hovered = false
+    /// 浅色模式下「纯白」和底色分不开，平时也描一圈细边
+    private var idleBorder: Color { background == .white ? .primary.opacity(0.12) : .clear }
 
     var body: some View {
         Button(action: action) {
             VStack(spacing: 6) {
                 ZStack {
-                    Color.black
+                    Color(nsColor: background.base)
                     if let thumbnail {
                         Image(decorative: thumbnail, scale: 2).resizable().scaledToFill()
                         Color.black.opacity(background.dim)
@@ -560,7 +594,7 @@ private struct BackgroundTile: View {
                 .clipShape(RoundedRectangle(cornerRadius: 8))
                 .overlay(
                     RoundedRectangle(cornerRadius: 8)
-                        .strokeBorder(selected ? Color.accentColor : (hovered ? Color.primary.opacity(0.25) : .clear),
+                        .strokeBorder(selected ? Color.accentColor : (hovered ? Color.primary.opacity(0.25) : idleBorder),
                                       lineWidth: selected ? 2.5 : 1.5)
                 )
                 .scaleEffect(hovered && !selected ? 1.02 : 1)
@@ -578,7 +612,7 @@ private struct BackgroundTile: View {
     }
 
     /// 每种背景一张缩略图：程序画的按 480×300 点、每点 1.5 像素画（顶上的幕布小样放大了也不糊），
-    /// 壁纸类用主屏的当前壁纸；纯黑没有图
+    /// 壁纸类用主屏的当前壁纸；纯黑、纯白没有图
     static func thumbnails() async -> [CurtainBackground: CGImage] {
         var out = await Task.detached {
             var drawn: [CurtainBackground: CGImage] = [:]
@@ -704,6 +738,7 @@ private struct AwayPane: View {
     @AppStorage(PrefKey.awayKeepDisplayOn) private var keepDisplayOn = true
     @AppStorage(PrefKey.awayDimBrightness) private var dimBrightness = false
     @AppStorage(PrefKey.awayUnlock) private var unlock = AwayUnlock.lockScreen
+    @AppStorage(PrefKey.curtainArt) private var art = CurtainArt.mechEye
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { _ in
@@ -716,12 +751,15 @@ private struct AwayPane: View {
                     onEnroll: antiPeepActions.enrollPrimary
                 )
                 Section {
-                    Toggle("屏幕常亮", isOn: $keepDisplayOn)
-                    Toggle("亮度调到最低", isOn: $dimBrightness)
+                    // 告示牌要一直看得见，这两项由 AwaySettings 固定住
+                    Toggle("屏幕常亮", isOn: art == .sign ? .constant(true) : $keepDisplayOn)
+                        .disabled(art == .sign)
+                    Toggle("亮度调到最低", isOn: art == .sign ? .constant(false) : $dimBrightness)
+                        .disabled(art == .sign)
                 } header: {
                     Text("防休眠")
                 } footer: {
-                    Text("关掉「屏幕常亮」后只阻止系统休眠，屏幕可以熄灭；如果系统设置了熄屏后立即要求密码，会话会被锁上。亮度调到最低时，内置屏调到最暗，外接屏变全黑，撤下幕布时恢复。设置在下次进入离开模式时生效。")
+                    Text(art == .sign ? "幕布图案现在是告示牌，屏幕会一直亮着、不调暗。换成别的图案后恢复你原来的设置。" : "关掉「屏幕常亮」后只阻止系统休眠，屏幕可以熄灭；如果系统设置了熄屏后立即要求密码，会话会被锁上。亮度调到最低时，内置屏调到最暗，外接屏变全黑，撤下幕布时恢复。设置在下次进入离开模式时生效。")
                         .foregroundStyle(.secondary)
                 }
                 Section {

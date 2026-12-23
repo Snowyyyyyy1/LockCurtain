@@ -1,5 +1,10 @@
 // Preferences.swift —— 外观和行为设置（UserDefaults）
 //
+// [INPUT]: 依赖 Foundation；类型来自 CurtainArt、CurtainBackground、GlobalHotKey、AntiPeepTypes、PhonePairing、OverlayController（CurtainMode）
+// [OUTPUT]: 导出 PrefKey、Prefs、AwayUnlock，和 UserDefaults 的 KVO 属性
+// [POS]: 所有设置的 key、默认值和旧值兼容都在这里；别处只读 Prefs 或用 @AppStorage(PrefKey.…)
+// [PROTOCOL]: Update this header on change, then check CLAUDE.md
+//
 // 设置窗口里用 @AppStorage 直接读写同一批 key；AppDelegate 监听 UserDefaults 变化，
 // 把 Dock / 菜单栏图标的开关即时应用到运行中的 App。
 
@@ -25,6 +30,8 @@ enum PrefKey {
     /// 遮罩文字：图案下面的标题和提示，空字符串 = 不显示这一行
     static let curtainTitle = "curtainTitle"
     static let curtainSubtitle = "curtainSubtitle"
+    /// 「告示牌」图案的文字，一行一句，第一行最大；空 = 只有背景
+    static let curtainSign = "curtainSign"
     /// 盖上幕布的全局快捷键：虚拟键码 + Carbon 修饰键（GlobalHotKey.swift）。没有这两个 key = 没设
     static let awayHotKeyCode = "awayHotKeyCode"
     static let awayHotKeyModifiers = "awayHotKeyModifiers"
@@ -89,6 +96,7 @@ enum Prefs {
     /// 离开模式下检测到主人回来时自动撤下幕布（默认关）
     static var liftAwayWhenOwnerReturned: Bool { UserDefaults.standard.liftAwayWhenOwnerReturned }
     static var phoneOverNetwork: Bool { UserDefaults.standard.bool(forKey: PrefKey.phoneOverNetwork) }
+    static let defaultCurtainSign = "暂时离开\n非占座　请勿挪动物品\n谢谢"
     static let defaultCurtainTitle = "LockCurtain 正在使用这台电脑"
     /// 老版本的英文默认值：存着的还是它，就当没改过（跟着新的默认走）
     static let legacyDefaultTitle = "LockCurtain is Using Your Mac"

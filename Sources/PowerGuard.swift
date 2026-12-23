@@ -1,5 +1,10 @@
 // PowerGuard.swift —— 离开模式下防休眠、压低亮度
 //
+// [INPUT]: 依赖 IOKit.pwr_mgt、DisplayServices 私有 API、ExternalDisplayDDC、Preferences
+// [OUTPUT]: 导出 AwaySettings、PowerGuard（engage / release / dimmedDisplayIDs）
+// [POS]: OverlayController 进离开模式时 engage、撤遮罩时 release；不管遮罩画什么
+// [PROTOCOL]: Update this header on change, then check CLAUDE.md
+//
 // 只在离开模式生效。真实锁屏时遮罩会一直盖着，那时防休眠会让锁屏过夜的 Mac 永远不睡。
 //
 // 两个用户设置（菜单「设置」，存 UserDefaults）：
@@ -11,6 +16,7 @@
 //                      BetterDisplay 的「组合亮度」也是这么再压暗的。撤遮罩时都恢复。
 //                      进程退出 / 崩溃时系统自动还原 gamma；DDC 亮度和内置屏亮度在 kill -9 时来不及恢复，需手动调回。
 //                      还原 gamma 用 CGDisplayRestoreColorSyncSettings，会连 BetterDisplay 等别的程序设的 gamma 一起还原
+// 图案选了「告示牌」时这两项不起作用：屏幕一直亮着、不调暗，不然告示没人看得见。
 //
 // 内置屏亮度不在主线程读写：DisplayServices 是同步 XPC，要等 corebrightnessd 回话。
 // 2026-12-21 合盖再开盖后 corebrightnessd 不回话，engage() 卡住主线程，遮罩撤不下来，只能 kill。
@@ -21,8 +27,10 @@ import AppKit
 import IOKit.pwr_mgt
 
 enum AwaySettings {
-    static var keepDisplayOn: Bool { UserDefaults.standard.object(forKey: PrefKey.awayKeepDisplayOn) as? Bool ?? true }
-    static var dimBrightness: Bool { UserDefaults.standard.bool(forKey: PrefKey.awayDimBrightness) }
+    /// 告示牌要给路过的人看，屏幕得一直亮着
+    private static var showsSign: Bool { Prefs.curtainArt == .sign }
+    static var keepDisplayOn: Bool { showsSign || (UserDefaults.standard.object(forKey: PrefKey.awayKeepDisplayOn) as? Bool ?? true) }
+    static var dimBrightness: Bool { !showsSign && UserDefaults.standard.bool(forKey: PrefKey.awayDimBrightness) }
 }
 
 @MainActor

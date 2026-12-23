@@ -21,7 +21,7 @@ Available for Mac and Windows.
 ## Features
 
 - **Away mode.** Turn it on yourself, or let rules do it: idle for N minutes, an app or process is running, an app is keeping the computer awake, a time window, on AC power. Away mode starts when all enabled conditions are met, and keeps the computer awake.
-- **Curtain styles.** Patterns: mechanical eye, demon eye, Taoist talisman, clock, vault door, padlock, or your own picture. Backgrounds: wallpaper, blurred wallpaper, black, or generated starfield, hills and carbon fiber. The two lines of text on the curtain can be changed too.
+- **Curtain styles.** Patterns: mechanical eye, demon eye, Taoist talisman, clock, vault door, padlock, your own picture, or a full-screen sign with your own text, such as "Back soon, please don't move my things" (Mac only). Backgrounds: wallpaper, blurred wallpaper, black, white (Mac only), or generated starfield, hills and carbon fiber. The two lines of text on the curtain can be changed too.
 - **Lock screen curtain** (Mac only). The same curtain also covers the real lock screen.
 - **Panel** (menu bar / notification area). What is keeping the computer awake right now, how long it slept in the last 24 hours, and "Keep awake": no curtain, just no sleep.
 - **Command line.** `--send away` / `hide` / `status`, so agents and scripts can turn on away mode themselves. On the Mac you can also trigger it remotely from an iPhone Shortcut over SSH.

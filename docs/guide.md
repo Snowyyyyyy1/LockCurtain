@@ -72,16 +72,21 @@ defaults write dev.local.lockcurtain showDockIcon -bool true
 defaults write dev.local.lockcurtain showMenuBarIcon -bool false
 ```
 
-**遮罩图案**：机械眼（默认）、魔瞳、镇宅符、机械表、保险库、挂锁、自定义图片、不显示。机械眼和魔瞳会盯光标（Windows 版也会）：光标一动，眼球就转过去看它，光标停在眼睛上时直视，在另一块屏上时斜着看过去；盯着时光圈或竖瞳收窄、不眨眼，光标停下 3 秒后回去东张西望。开着视觉防偷窥时，光标停下 3 秒后，眼睛改盯镜头前离得最近的人（脸框最大的那个，不管是不是你），人走开 3 秒后再回去东张西望；鼠标一动又先盯光标。这只借用防偷窥已经开着的摄像头，不为它另开，所以没开防偷窥、系统锁屏或睡眠时只跟光标。有人在镜头前时图案不降帧、不停帧（Windows 版没有）。光标位置每帧读一次 `NSEvent.mouseLocation`，不需要新权限；移动鼠标不会撤遮罩（移动和触控板手势会被吞掉，下层 app 收不到，但光标照样动），只有按键、点击、滚轮会。程序挪动光标时眼睛也会跟。开了「减弱动态效果」时不动。镇宅符照《太上秘法镇宅灵符》（正统道藏洞真部神符类）第三十道描的，原注「盗贼不侵，万事称意」。自定义图片默认是账户头像，在通用页可以换成任意图片（缩到 512px 以内存进设置的 `curtainImage`），可以选裁成圆形（`curtainImageRound`）。
+**遮罩图案**：机械眼（默认）、魔瞳、镇宅符、机械表、保险库、挂锁、自定义图片、告示牌、不显示。机械眼和魔瞳会盯光标（Windows 版也会）：光标一动，眼球就转过去看它，光标停在眼睛上时直视，在另一块屏上时斜着看过去；盯着时光圈或竖瞳收窄、不眨眼，光标停下 3 秒后回去东张西望。开着视觉防偷窥时，光标停下 3 秒后，眼睛改盯镜头前离得最近的人（脸框最大的那个，不管是不是你），人走开 3 秒后再回去东张西望；鼠标一动又先盯光标。这只借用防偷窥已经开着的摄像头，不为它另开，所以没开防偷窥、系统锁屏或睡眠时只跟光标。有人在镜头前时图案不降帧、不停帧（Windows 版没有）。光标位置每帧读一次 `NSEvent.mouseLocation`，不需要新权限；移动鼠标不会撤遮罩（移动和触控板手势会被吞掉，下层 app 收不到，但光标照样动），只有按键、点击、滚轮会。程序挪动光标时眼睛也会跟。开了「减弱动态效果」时不动。镇宅符照《太上秘法镇宅灵符》（正统道藏洞真部神符类）第三十道描的，原注「盗贼不侵，万事称意」。自定义图片默认是账户头像，在通用页可以换成任意图片（缩到 512px 以内存进设置的 `curtainImage`），可以选裁成圆形（`curtainImageRound`）。
 通用页里点缩略图切换，下次显示遮罩时生效；也可以 `defaults write dev.local.lockcurtain curtainArt mechEye`
-（取值 `mechEye` / `demonEye` / `talisman` / `clock` / `vault` / `padlock` / `custom` / `none`）。动画图案都按时间实时画，每秒 30 帧，
+（取值 `mechEye` / `demonEye` / `talisman` / `clock` / `vault` / `padlock` / `custom` / `sign` / `none`）。动画图案都按时间实时画，每秒 30 帧，
 加新图案见 `Sources/CurtainArt.swift` 文件头。
 
-**遮罩背景**：壁纸（默认，当前壁纸压暗 28%）、模糊壁纸、纯黑、星空、远山、碳纤维。星空、远山、碳纤维是程序画的静态图，
+**告示牌**：整屏只显示几行大字，给路过的人看，默认是「暂时离开 / 非占座　请勿挪动物品 / 谢谢」。在通用页选中告示牌后直接改内容，存在设置的 `curtainSign`；
+第一行最大，其余行是它的 0.42 倍，每行不自动换行，字号由最宽的一行和总高度撑满，所以一行越短字越大。清空就只剩背景。
+底色用「遮罩背景」选纯黑或纯白，文字颜色自动反过来。选了告示牌时不显示下面说的标题和提示，离开模式的「屏幕常亮」固定为开、「亮度调到最低」固定为关，不然告示看不见。
+静态文字，不耗电；只有 Mac 版有。
+
+**遮罩背景**：壁纸（默认，当前壁纸压暗 28%）、模糊壁纸、纯黑、纯白、星空、远山、碳纤维。星空、远山、碳纤维是程序画的静态图，
 每次显示遮罩时按屏幕像素尺寸在后台线程画一张（2 倍屏上 150～800 毫秒），不跑动画，也不用抓屏。
-纯黑能让外接屏也暗下来（外接屏调不了亮度）。通用页里点缩略图切换，或者
+纯黑能让外接屏也暗下来（外接屏调不了亮度）。纯白底上的文字和告示牌自动用黑字，解锁面板的底色加深（只有 Mac 版有纯白）。通用页里点缩略图切换，或者
 `defaults write dev.local.lockcurtain curtainBackground black`
-（取值 `wallpaper` / `blurred` / `black` / `starfield` / `hills` / `carbon`）。画法见 `Sources/CurtainBackground.swift`。
+（取值 `wallpaper` / `blurred` / `black` / `white` / `starfield` / `hills` / `carbon`）。画法见 `Sources/CurtainBackground.swift`。
 
 **遮罩文字**：图案下面的两行字，默认标题 `LockCurtain is Using Your Mac`、提示 `Press any key or click to unlock`。
 在通用页的「遮罩文字」里改，下次显示遮罩时生效；某一行留空就不显示这一行，超过 480pt 宽自动换行。也可以
@@ -225,11 +230,12 @@ NSWindow  styleMask = 0
           ignoresMouseEvents = true
           canBecomeKey = false
 └── contentView
-    ├── wallpaperView   layer.contents = CGImage（壁纸 / 模糊壁纸 / 程序画的背景，纯黑时为空），
+    ├── wallpaperView   layer.contents = CGImage（壁纸 / 模糊壁纸 / 程序画的背景，纯黑、纯白时为空），backgroundColor 是底色，
     │                   contentsGravity = resizeAspectFill
     ├── dimView         black，壁纸 alpha 0.28、模糊壁纸 0.35，其余 0
     ├── artView         NSHostingView(CurtainArtView)：眼睛 160x160 centerY -88，30 帧/秒，
-    │                   自定义图片 140x140 centerY -78；系统开了「减弱动态效果」时停在一帧
+    │                   自定义图片 140x140 centerY -78；系统开了「减弱动态效果」时停在一帧；
+    │                   告示牌是铺满整屏的 NSHostingView(SignView)，textStack 空着、移到底边上方 40
     └── textStack       标题 15pt medium / 提示 12pt semibold，宽度随文字、最宽 480 换行，
                         空的那行不放；vertical + centerX，spacing 15，顶边 centerY +10
 ```
@@ -514,7 +520,7 @@ LockCurtain/
 │   ├── OverlayController.swift   遮罩窗口、锁屏监听、退出路径
 │   ├── SkyLightSpace.swift       把遮罩放进层级 400 的私有空间（私有 API，失效时退回）
 │   ├── CurtainArt.swift          遮罩图案的列表和视图
-│   ├── CurtainBackground.swift   遮罩背景：壁纸、模糊壁纸、纯黑，和程序画的星空、远山、碳纤维
+│   ├── CurtainBackground.swift   遮罩背景：壁纸、模糊壁纸、纯黑、纯白，和程序画的星空、远山、碳纤维
 │   ├── MechEye.swift             遮罩上的机械眼（SwiftUI Canvas，按时间 t 画帧）
 │   ├── ArtPresets.swift          其余动画图案：魔瞳、镇宅符、机械表、保险库门、挂锁
 │   ├── WallpaperCapture.swift    壁纸采集（纯 async）

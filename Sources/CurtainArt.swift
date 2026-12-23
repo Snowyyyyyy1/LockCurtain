@@ -1,5 +1,10 @@
 // CurtainArt.swift —— 遮罩中间的图案，设置窗口里可以换
 //
+// [INPUT]: 依赖 SwiftUI、OpenDirectory（账户头像）、Preferences（PrefKey、Prefs 默认文字）、MechEye 与 ArtPresets 的画法
+// [OUTPUT]: 导出 CurtainArt、CurtainArtView、SignView、ArtLayers、CurtainImage
+// [POS]: 图案的列表和视图；OverlayController 贴在遮罩上，SettingsWindow 用它画小样和缩略图
+// [PROTOCOL]: Update this header on change, then check CLAUDE.md
+//
 // 动画图案都是「时间 t → 一帧」的纯函数，用 TimelineView + Canvas 实时画；
 // 同一个 t 永远画出同一帧，Tools/EyePreview.swift 靠这一点离线出预览。
 // 两只眼还会盯光标，多一个参数 MechEye.Stare，记着光标什么时候动过、眼球最近一跳的起止点。
@@ -7,6 +12,7 @@
 // 不动的层（外壳、表盘、墙板、锁身、纸）带每帧都要算的阴影和模糊：ArtLayerCache 按尺寸画成位图，
 // 每帧贴图、只画动的部分。不传缓存层时（Tools/EyePreview）照旧逐层现画，结果一样。
 // 遮罩上的图案在这块屏被调到 0 亮度时整个停住；遮罩上（看效果除外）光标 30 秒没动降到每秒 8 帧、2 分钟停帧，一动马上回到 30 帧。
+// 「告示牌」不是中间的一块图案，而是铺满整屏的大字（SignView），遮罩和小样都直接用 SignView，不按 size / offsetY 摆。
 // 新加一种图案：在 CurtainArt 里加一个 case，补上 title / size / offsetY / layeredDraw（有不动的层再补 staticBack / staticFront）。
 
 import AppKit
@@ -15,7 +21,7 @@ import OpenDirectory
 import SwiftUI
 
 enum CurtainArt: String, CaseIterable, Identifiable {
-    case mechEye, demonEye, talisman, clock, vault, padlock, custom, none
+    case mechEye, demonEye, talisman, clock, vault, padlock, custom, sign, none
 
     var id: Self { self }
 
@@ -28,6 +34,7 @@ enum CurtainArt: String, CaseIterable, Identifiable {
         case .vault: "保险库"
         case .padlock: "挂锁"
         case .custom: "自定义图片"
+        case .sign: "告示牌"
         case .none: "不显示"
         }
     }
@@ -36,6 +43,7 @@ enum CurtainArt: String, CaseIterable, Identifiable {
     var size: CGFloat {
         switch self {
         case .mechEye, .demonEye, .talisman, .clock, .vault, .padlock: 160
+        case .sign: 160     // 只有缩略图用；遮罩上铺满整屏
         case .custom: 140
         case .none: 0
         }
@@ -63,7 +71,7 @@ enum CurtainArt: String, CaseIterable, Identifiable {
         case .talisman: { g, s, t, _, l in TalismanArt.draw(&g, size: s, t: t, layers: l) }
         case .vault: { g, s, t, _, l in VaultArt.draw(&g, size: s, t: t, layers: l) }
         case .padlock: { g, s, t, _, l in PadlockArt.draw(&g, size: s, t: t, layers: l) }
-        case .custom, .none: nil
+        case .custom, .sign, .none: nil
         }
     }
 
@@ -75,7 +83,7 @@ enum CurtainArt: String, CaseIterable, Identifiable {
         case .vault: VaultArt.drawBack
         case .padlock: PadlockArt.drawBodyLayer
         case .talisman: TalismanArt.drawPaper
-        case .demonEye, .custom, .none: nil
+        case .demonEye, .custom, .sign, .none: nil
         }
     }
 
@@ -285,6 +293,8 @@ struct CurtainArtView: View {
                 }
             } else if art == .custom {
                 CustomImageArt()
+            } else if art == .sign {
+                SignView(ink: .white)
             }
         }
         .onReceive(activity?.$wakeToken.dropFirst().eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()) { _ in
@@ -311,6 +321,54 @@ struct CurtainArtView: View {
             sleeping = stillSleep
             slow = stillSlow
         }
+    }
+}
+
+/// 告示牌：几行大字铺满给它的地方，远处也看得清。第一行最大，其余行小一截；
+/// 每行原样显示、不换行，字号由最宽的一行和总高度决定，所以一行越短字越大。静态的，不耗电
+struct SignView: View {
+    let ink: Color
+    @AppStorage(PrefKey.curtainSign) private var text = Prefs.defaultCurtainSign
+
+    /// 除第一行外，字号是第一行的几倍
+    private static let restRatio: CGFloat = 0.42
+    /// 行与行之间空第一行字号的几倍
+    private static let gapRatio: CGFloat = 0.1
+    /// 字最多占宽、高的多少；上下留的空放「正在锁屏…」那行状态
+    private static let maxWidth: CGFloat = 0.84, maxHeight: CGFloat = 0.7
+
+    var body: some View {
+        GeometryReader { geo in
+            // 首尾的空行去掉，中间的空行留着当间隔
+            let lines = text.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: .newlines)
+            let size = Self.fontSize(lines, in: geo.size)
+            VStack(spacing: size * Self.gapRatio) {
+                ForEach(Array(lines.enumerated()), id: \.offset) { i, line in
+                    Text(line.isEmpty ? " " : line)
+                        .font(Font(Self.font(i, size)))
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+            }
+            .foregroundStyle(ink)
+            .frame(width: geo.size.width, height: geo.size.height)
+        }
+    }
+
+    private static func font(_ line: Int, _ size: CGFloat) -> NSFont {
+        line == 0 ? .systemFont(ofSize: size, weight: .bold) : .systemFont(ofSize: size * restRatio, weight: .medium)
+    }
+
+    /// 第一行的字号：按 100pt 量一遍，再等比放大到刚好放得下
+    private static func fontSize(_ lines: [String], in box: CGSize) -> CGFloat {
+        let probe: CGFloat = 100
+        let sizes = lines.enumerated().map { i, line in
+            NSAttributedString(string: line.isEmpty ? " " : line, attributes: [.font: font(i, probe)]).size()
+        }
+        let width = sizes.map(\.width).max() ?? 0
+        let height = sizes.map(\.height).reduce(0, +) + probe * gapRatio * CGFloat(lines.count - 1)
+        guard width > 0, height > 0 else { return probe }
+        return probe * min(box.width * maxWidth / width, box.height * maxHeight / height)
     }
 }
 

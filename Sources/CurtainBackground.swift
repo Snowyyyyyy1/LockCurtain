@@ -1,4 +1,9 @@
-// CurtainBackground.swift —— 遮罩的背景：当前壁纸、模糊壁纸、纯黑，或者程序画的几张图
+// CurtainBackground.swift —— 遮罩的背景：当前壁纸、模糊壁纸、纯黑、纯白，或者程序画的几张图
+//
+// [INPUT]: 依赖 AppKit、CoreImage、MechEye.rand、WallpaperCapture 的 WallpaperStore
+// [OUTPUT]: 导出 CurtainBackground（含底色 base、文字色 ink、压暗 dim）、CurtainBackgroundCache
+// [POS]: 遮罩最底下一层；OverlayController 贴图、铺底色、取文字色，SettingsWindow 画小样和缩略图，AppDelegate 预热
+// [PROTOCOL]: Update this header on change, then check CLAUDE.md
 //
 // 程序画的图是静态的：按屏幕的像素尺寸在后台线程画一张贴上去，不跑动画，
 // 遮罩挂几个小时也不多耗电。画好的图留在 CurtainBackgroundCache 里，启动和换背景时就预先画好。用 Core Graphics 画（能在后台线程跑），坐标是屏幕的点、y 向下；
@@ -9,7 +14,7 @@ import AppKit
 import CoreImage
 
 enum CurtainBackground: String, CaseIterable, Identifiable {
-    case wallpaper, blurred, black, starfield, hills, carbon
+    case wallpaper, blurred, black, white, starfield, hills, carbon
 
     var id: Self { self }
 
@@ -18,6 +23,7 @@ enum CurtainBackground: String, CaseIterable, Identifiable {
         case .wallpaper: "壁纸"
         case .blurred: "模糊壁纸"
         case .black: "纯黑"
+        case .white: "纯白"
         case .starfield: "星空"
         case .hills: "远山"
         case .carbon: "碳纤维"
@@ -26,6 +32,12 @@ enum CurtainBackground: String, CaseIterable, Identifiable {
 
     /// 背景要用抓到的壁纸
     var usesWallpaper: Bool { self == .wallpaper || self == .blurred }
+
+    /// 铺在最底下的颜色；纯黑、纯白只有这一层，没有图
+    var base: NSColor { self == .white ? .white : .black }
+
+    /// 压在背景上的文字用什么颜色，和背景反过来
+    var ink: NSColor { self == .white ? .black : .white }
 
     /// 叠在背景上的黑色压暗层；程序画的图本身够暗，不再压
     var dim: CGFloat {
@@ -49,14 +61,14 @@ enum CurtainBackground: String, CaseIterable, Identifiable {
         return ciContext.createCGImage(soft, from: small.extent) ?? wallpaper
     }
 
-    /// 程序画的背景，size 是屏幕的点、scale 是每点几个像素；壁纸类和纯黑返回 nil
+    /// 程序画的背景，size 是屏幕的点、scale 是每点几个像素；壁纸类、纯黑、纯白返回 nil
     func render(size: CGSize, scale: CGFloat) -> CGImage? {
         let draw: (CGContext, CGSize, CGFloat) -> Void
         switch self {
         case .starfield: draw = Starfield.draw
         case .hills: draw = Hills.draw
         case .carbon: draw = Carbon.draw
-        case .wallpaper, .blurred, .black: return nil
+        case .wallpaper, .blurred, .black, .white: return nil
         }
         let w = Int((size.width * scale).rounded()), h = Int((size.height * scale).rounded())
         guard w > 0, h > 0, let ctx = bitmap(w, h) else { return nil }

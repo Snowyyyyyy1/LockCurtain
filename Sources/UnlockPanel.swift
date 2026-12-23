@@ -33,8 +33,11 @@ final class UnlockPanel: NSPanel {
     private let errorLabel = NSTextField(labelWithString: "")
     private var touchIDView: LAAuthenticationView?
 
-    /// ctx = nil 表示触控 ID 不可用，只显示密码
-    init(contentRect: NSRect, ctx: LAContext?) {
+    /// 底下是白底幕布时，毛玻璃上叠多深的黑：白光透上来是浅灰，白字看不清
+    private static let tintOnLight: CGFloat = 0.62
+
+    /// ctx = nil 表示触控 ID 不可用，只显示密码；onLight：面板底下是白底幕布
+    init(contentRect: NSRect, ctx: LAContext?, onLight: Bool = false) {
         super.init(contentRect: contentRect, styleMask: [.borderless, .nonactivatingPanel],
                    backing: .buffered, defer: false)
         backgroundColor = .clear
@@ -45,7 +48,7 @@ final class UnlockPanel: NSPanel {
         collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenNone]
         hidesOnDeactivate = false
         contentView?.wantsLayer = true          // 密码错时要抖 contentView 的 layer
-        buildContent(ctx: ctx)
+        buildContent(ctx: ctx, onLight: onLight)
     }
 
     /// borderless 窗口默认不能成为 key，要接键盘得打开
@@ -168,7 +171,7 @@ final class UnlockPanel: NSPanel {
         prefetchedPicture ?? NSImage(systemSymbolName: "person.crop.circle.fill", accessibilityDescription: nil)
     }
 
-    private func buildContent(ctx: LAContext?) {
+    private func buildContent(ctx: LAContext?, onLight: Bool) {
         backdropView.translatesAutoresizingMaskIntoConstraints = false
         backdropView.blendingMode = .behindWindow
         backdropView.material = .hudWindow
@@ -180,6 +183,14 @@ final class UnlockPanel: NSPanel {
         backdropView.layer?.backgroundColor = NSColor(calibratedWhite: 0.06, alpha: 0.32).cgColor
         backdropView.layer?.borderWidth = 1
         backdropView.layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
+        if onLight {
+            // 要用子视图：NSVisualEffectView 不显示自己 layer 的 backgroundColor（实测 2026-12-23，改深浅截图没变化）
+            let tint = NSView(frame: backdropView.bounds)
+            tint.autoresizingMask = [.width, .height]
+            tint.wantsLayer = true
+            tint.layer?.backgroundColor = NSColor(calibratedWhite: 0.06, alpha: Self.tintOnLight).cgColor
+            backdropView.addSubview(tint)
+        }
 
         let stack = NSStackView(frame: .zero)
         stack.orientation = .vertical

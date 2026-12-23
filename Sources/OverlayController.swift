@@ -1,5 +1,11 @@
 // OverlayController.swift —— 遮罩、锁屏感知、退出路径
 //
+// [INPUT]: 依赖 CurtainArt、CurtainBackground、Preferences、PowerGuard、CurtainInputFilter、UnlockPanel、SkyLightSpace、
+//          LiveBlurCurtainView、CurtainCapture、ScreenChangeCoalescer
+// [OUTPUT]: 导出 OverlayController（show / hide / 防偷窥遮挡 / 解锁面板）、OverlayWindow、CoverRefusal、sessionLocked()
+// [POS]: 遮罩的唯一所有者：建窗、层级、退出路径都在这里；AppDelegate、手机、规则、防偷窥都经它盖上和撤下
+// [PROTOCOL]: Update this header on change, then check CLAUDE.md
+//
 // 设计约束：
 //  1. 遮罩窗口放进层级 400 的私有空间（SkyLightSpace），盖住一切；
 //     私有 API 失效时退回 level = CGShieldingWindowLevel()+1（2147483629）+ guardLevel。
@@ -613,7 +619,8 @@ final class OverlayController: AntiPeepOverlaySink {
 
         let ctx = LAContext()
         let biometrics = ctx.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
-        let panel = UnlockPanel(contentRect: frame, ctx: biometrics ? ctx : nil)
+        let panel = UnlockPanel(contentRect: frame, ctx: biometrics ? ctx : nil,
+                                onLight: purpose == .away && Prefs.curtainBackground == .white)
         // 防偷窥遮挡窗口在 shielding 层级，离开模式遮罩可能被 guardLevel 抬得更高：取两者之上
         panel.level = NSWindow.Level(rawValue: max(currentLevel, Int(CGShieldingWindowLevel())) + 1)
         panel.sharingType = stealthEnabled ? .none : .readOnly
@@ -892,13 +899,17 @@ final class OverlayController: AntiPeepOverlaySink {
             ? NSColor.clear.cgColor
             : NSColor.black.cgColor
 
-        let (wallpaperView, wallpaperLayer) = buildWallpaperView(for: screen)
-        let dim = buildDim(Prefs.curtainBackground.dim)
+        let background = Prefs.curtainBackground
+        let (wallpaperView, wallpaperLayer) = buildWallpaperView(base: background.base)
+        let dim = buildDim(background.dim)
         let art = Prefs.curtainArt
         // 图案中心：水平居中，竖直方向按 offsetY 往上挪（Auto Layout 的 y 朝下，屏幕坐标的 y 朝上）
-        let artView = buildArt(art, center: CGPoint(x: screen.frame.midX, y: screen.frame.midY - art.offsetY),
-                               dimmed: power.dimmedDisplayIDs.contains(screen.displayID))
-        let text = buildText(for: mode ?? .preview)
+        let artView = art == .sign
+            ? buildSign(ink: background.ink)
+            : buildArt(art, center: CGPoint(x: screen.frame.midX, y: screen.frame.midY - art.offsetY),
+                       dimmed: power.dimmedDisplayIDs.contains(screen.displayID))
+        // 告示牌不带图案下面那两行字；空的 stack 留着，「正在锁屏…」要用
+        let text = art == .sign ? Self.textStack([]) : buildText(for: mode ?? .preview)
 
         for v in [wallpaperView, dim, artView, text] { content.addSubview(v) }
 
@@ -911,9 +922,18 @@ final class OverlayController: AntiPeepOverlaySink {
             dim.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             dim.topAnchor.constraint(equalTo: content.topAnchor),
             dim.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            text.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+        ])
+        NSLayoutConstraint.activate(art == .sign ? [
+            artView.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            artView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            artView.topAnchor.constraint(equalTo: content.topAnchor),
+            artView.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            // 状态那行放在大字下面的空白里
+            text.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -Self.signStatusInset),
+        ] : [
             artView.centerXAnchor.constraint(equalTo: content.centerXAnchor),
             artView.centerYAnchor.constraint(equalTo: content.centerYAnchor, constant: art.offsetY),
-            text.centerXAnchor.constraint(equalTo: content.centerXAnchor),
             // 顶边固定在原来两行字的顶边（中心 +33.5、高 47），换行只往下长，不会压到图案
             text.topAnchor.constraint(equalTo: content.centerYAnchor, constant: 10),
         ])
@@ -921,13 +941,13 @@ final class OverlayController: AntiPeepOverlaySink {
         return (w, wallpaperLayer, [artView, text])
     }
 
-    private func buildWallpaperView(for screen: NSScreen) -> (NSView, CALayer) {
+    private func buildWallpaperView(base: NSColor) -> (NSView, CALayer) {
         let v = NSView()
         v.translatesAutoresizingMaskIntoConstraints = false
         v.wantsLayer = true
         let l = v.layer!
         l.contentsGravity = .resizeAspectFill
-        l.backgroundColor = NSColor.black.cgColor
+        l.backgroundColor = base.cgColor
         l.masksToBounds = true
         return (v, l)
     }
@@ -952,6 +972,17 @@ final class OverlayController: AntiPeepOverlaySink {
         return v
     }
 
+    /// 告示牌：大字铺满整屏。不要 NSHostingView 自带的尺寸约束，大小只跟着窗口走
+    private func buildSign(ink: NSColor) -> NSView {
+        let v = NSHostingView(rootView: SignView(ink: Color(nsColor: ink)))
+        v.sizingOptions = []
+        v.translatesAutoresizingMaskIntoConstraints = false
+        return v
+    }
+
+    /// 告示牌底下「正在锁屏…」离屏幕底边多远
+    private static let signStatusInset: CGFloat = 40
+
     /// 图案下面的标题和提示，设置里可改，空的那行不显示。
     /// 宽度跟着文字走，超过 480pt 换行（原来定死 194pt，默认标题要 214pt，末尾的 "ac" 被裁掉）
     private func buildText(for mode: CurtainMode) -> NSView {
@@ -964,6 +995,10 @@ final class OverlayController: AntiPeepOverlaySink {
             return text.isEmpty ? nil : Self.textLabel(text, font: font, id: id)
         }
 
+        return Self.textStack(labels)
+    }
+
+    private static func textStack(_ labels: [NSTextField]) -> NSStackView {
         let stack = NSStackView(views: labels)
         stack.orientation = .vertical
         stack.alignment = .centerX
@@ -977,7 +1012,7 @@ final class OverlayController: AntiPeepOverlaySink {
     private static func textLabel(_ text: String, font: NSFont, id: NSUserInterfaceItemIdentifier?) -> NSTextField {
         let l = NSTextField(wrappingLabelWithString: text)
         l.font = font
-        l.textColor = NSColor.white.withAlphaComponent(0.5)
+        l.textColor = Prefs.curtainBackground.ink.withAlphaComponent(0.5)
         l.alignment = .center
         l.preferredMaxLayoutWidth = 480
         l.translatesAutoresizingMaskIntoConstraints = false
